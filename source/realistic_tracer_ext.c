@@ -68,6 +68,7 @@ typedef enum WeaponCat {
 typedef bool  (*FnRaycastClosest)(const void* colWorld, const void* params, void* result);
 typedef void* (*FnGetSelectedHuman)(const void* gameInput);
 typedef Vec3* (*FnGetFirearmMuzzlePoint)(const void* humanClient, Vec3* outPos);
+typedef void* (*FnGetParticleTemplate)(void* objLib, const char* name);
 typedef void* (*FnGetFgDrawList)(void);
 typedef void  (*FnAddLine)(void* dl, const Vec2* p1, const Vec2* p2, uint32_t col, float thickness);
 typedef void  (*FnAddConvexPolyFilled)(void* dl, const Vec2* points, int num_points, uint32_t col);
@@ -81,9 +82,10 @@ typedef struct TracerConfig {
     bool  enabled;        /* Per-weapon TC 3D tracer opt-in */
     bool  nativeWave;     /* Per-weapon Distort Wave / native trail opt-in (NBT coexistence) */
     int   everyN;         /* 1..15 */
-    float size;           /* 0.30..3.00 */
-    float length;         /* 0.30..3.00 */
+    float size;           /* 0.15..3.00 */
+    float length;         /* 0.20..3.00 */
     float animSpeed;      /* 0.20..3.00 */
+    float waveWidth;      /* 0.20..3.00 (per-weapon Distort Wave thickness multiplier) */
     float offsetSideCm;   /* -30..+30 cm (L/R) */
     float offsetFwdCm;    /* -60..+60 cm (Back/Fwd) */
     float offsetUpCm;     /* -40..+40 cm (Down/Up in 3D Y) */
@@ -123,9 +125,10 @@ static TracerConfig g_globalCfg = {
     .enabled = false,
     .nativeWave = false,
     .everyN = 5,
-    .size = 1.00f,
-    .length = 1.00f,
-    .animSpeed = 1.00f,
+    .size = 0.28f,
+    .length = 0.55f,
+    .animSpeed = 1.08f,
+    .waveWidth = 1.00f,
     .offsetSideCm = 0.0f,
     .offsetFwdCm = 0.0f,
     .offsetUpCm = 0.0f,
@@ -141,8 +144,10 @@ static int g_weaponCfgCount = 0;
 /* --- Resolved Game Bindings --- */
 static void** g_ppGameServer = NULL;
 static void** g_ppGameInput  = NULL;
+static void** g_ppObjectLib  = NULL;
 static void*  g_humanListPtr = NULL;
 static void*  g_clientHumanListPtr = NULL;
+static void*  g_sniperPosListPtr = NULL;
 static void*  g_fnFirearmFire   = NULL;
 static void*  g_fnFirearmReload = NULL;
 static void*  g_fnRaycastMulti  = NULL;
@@ -151,6 +156,7 @@ static void*  g_fnCreateParts   = NULL;
 static FnRaycastClosest        g_fnRaycastClosest = NULL;
 static FnGetSelectedHuman      g_fnGetSelectedHuman = NULL;
 static FnGetFirearmMuzzlePoint g_fnGetMuzzlePoint = NULL;
+static FnGetParticleTemplate   g_fnGetParticleTmpl = NULL;
 
 static int32_t g_offGameCommonColWorld = -1;
 static int32_t g_offGameClientCamera   = -1;
@@ -162,6 +168,10 @@ static int32_t g_offListOwner          = -1;
 static int32_t g_offClientListHead     = -1;
 static int32_t g_offClientListNext     = -1;
 static int32_t g_offClientListOwner    = -1;
+static int32_t g_offSniperListHead     = -1;
+static int32_t g_offSniperListNext     = -1;
+static int32_t g_offSniperListOwner    = -1;
+static int32_t g_offSniperTargetPos    = -1;
 static int32_t g_offEntityId           = -1;
 static int32_t g_offEntityHealth       = -1;
 static int32_t g_offEntityOrigin       = -1;
@@ -191,6 +201,12 @@ static int32_t g_rayResultSize         = 0;
 static int32_t g_offRendererPartsPool  = -1;
 static int32_t g_offPsTemplate         = -1;
 static int32_t g_offPsTmplName         = -1;
+static int32_t g_offPsScale            = -1;
+static int32_t g_offPsEmitters         = -1;
+static int32_t g_offListEmitterPtr     = -1;
+static int32_t g_offListEmitterCount   = -1;
+static int32_t g_szParticleEmitter     = 0;
+static int32_t g_offEmitterScale       = -1;
 static int64_t g_eqpTypeFirearm        = -1;
 static int64_t g_humanTypeBadGuy       = -1;
 static int64_t g_moveFlagCrouched      = 0;
@@ -233,6 +249,8 @@ static _Thread_local int   g_tlsRicochetCount = 0;
 
 typedef struct TracerStreak {
     bool     active;
+    bool     isSniper;
+    uint8_t  framesDrawn;
     Vec3     start;
     Vec3     dir;
     float    totalDist;
@@ -264,9 +282,16 @@ typedef struct RecentShot {
     Vec3     dir;
     uint64_t spawnMs;
     bool     allowNativeWave;
+    float    waveWidth;
 } RecentShot;
 static RecentShot g_recentShots[MAX_RECENT_SHOTS];
 static int g_recentShotNext = 0;
+
+/* Last observed off-map Sniper Support straight-line trajectory (for on-map sample preview) */
+static bool  g_hasLastSniper    = false;
+static Vec3  g_lastSniperStart  = { 0.0f, 0.0f, 0.0f };
+static Vec3  g_lastSniperDir    = { 1.0f, 0.0f, 0.0f };
+static float g_lastSniperDist   = 0.0f;
 
 /* Ring cache mapping ParticleSystem* -> ParticleSystem_Template* (fallback if ParticleSystem::m_pTemplate unavailable) */
 #define MAX_PS_TMPL_CACHE 128
@@ -347,10 +372,12 @@ static const char* read_hashed_str(const void* addr) {
 static TracerConfig make_default_cfg(void) {
     TracerConfig c;
     c.enabled = false;
+    c.nativeWave = false;
     c.everyN = 5;
-    c.size = 1.00f;
-    c.length = 1.00f;
-    c.animSpeed = 1.00f;
+    c.size = 0.28f;
+    c.length = 0.55f;
+    c.animSpeed = 1.08f;
+    c.waveWidth = 1.00f;
     c.offsetSideCm = 0.0f;
     c.offsetFwdCm = 0.0f;
     c.offsetUpCm = 0.0f;
@@ -361,11 +388,26 @@ static TracerConfig make_default_cfg(void) {
     return c;
 }
 
+static TracerConfig make_sniper_support_default_cfg(void) {
+    TracerConfig c = make_default_cfg();
+    c.enabled    = g_optSniperSupportTracer;
+    c.nativeWave = true;
+    c.everyN     = 1;
+    c.size       = 0.46f;
+    c.length     = 0.88f;
+    c.animSpeed  = 1.50f;
+    c.colorR     = 255;
+    c.colorG     = 235;
+    c.colorB     = 140;
+    return c;
+}
+
 static void clamp_cfg(TracerConfig* c) {
     c->everyN         = clamp_i(c->everyN, 1, 15);
-    c->size           = clamp_f(c->size, 0.30f, 3.00f);
-    c->length         = clamp_f(c->length, 0.30f, 3.00f);
+    c->size           = clamp_f(c->size, 0.15f, 3.00f);
+    c->length         = clamp_f(c->length, 0.20f, 3.00f);
     c->animSpeed      = clamp_f(c->animSpeed, 0.20f, 3.00f);
+    c->waveWidth      = clamp_f(c->waveWidth, 0.20f, 3.00f);
     c->offsetSideCm   = clamp_f(c->offsetSideCm, -30.0f, 30.0f);
     c->offsetFwdCm    = clamp_f(c->offsetFwdCm, -60.0f, 60.0f);
     c->offsetUpCm     = clamp_f(c->offsetUpCm, -40.0f, 40.0f);
@@ -610,20 +652,28 @@ static TracerConfig make_enemy_tuned_cfg(const char* weaponName, WeaponCat cat) 
     return c;
 }
 
+static bool is_sniper_support_weapon_name(const char* name) {
+    if (!name || !*name) return false;
+    return (_stricmp(name, "Sniper Support") == 0 || _stricmp(name, "SniperRifle") == 0);
+}
+
 static bool resolve_weapon_effective(const char* weaponName, WeaponCat cat, bool isEnemy, TracerConfig* outCfg) {
+    /* Map DK2's off-map Sniper Position firearm ("SniperRifle") to "Sniper Support" config */
+    const char* lookupName = is_sniper_support_weapon_name(weaponName) ? "Sniper Support" : weaponName;
+
     /* Live preview override while editor window is open */
     if (g_winOpen) {
-        if (g_uiSelectedIdx > 0 && weaponName && _stricmp(g_uiWeapons[g_uiSelectedIdx], weaponName) == 0) {
+        if (g_uiSelectedIdx > 0 && lookupName && _stricmp(g_uiWeapons[g_uiSelectedIdx], lookupName) == 0) {
             *outCfg = g_editCfg;
             return g_editIsCustom ? g_editCfg.enabled : (g_editCfg.enabled || is_category_enabled(cat));
         }
-        if (g_uiSelectedIdx == 0 && find_weapon_cfg_idx(weaponName) < 0) {
-            *outCfg = isEnemy ? make_enemy_tuned_cfg(weaponName, cat) : g_editCfg;
+        if (g_uiSelectedIdx == 0 && find_weapon_cfg_idx(lookupName) < 0) {
+            *outCfg = isEnemy ? make_enemy_tuned_cfg(lookupName, cat) : g_editCfg;
             return is_category_enabled(cat);
         }
     }
 
-    int idx = find_weapon_cfg_idx(weaponName);
+    int idx = find_weapon_cfg_idx(lookupName);
     if (idx >= 0) {
         *outCfg = g_weaponCfgs[idx].cfg;
         if (g_weaponCfgs[idx].userModified) {
@@ -631,6 +681,10 @@ static bool resolve_weapon_effective(const char* weaponName, WeaponCat cat, bool
         }
         /* Built-in default preset: enabled if preset is ON (e.g. MGs) OR its category is opted-in */
         return g_weaponCfgs[idx].cfg.enabled || is_category_enabled(cat);
+    }
+    if (is_sniper_support_weapon_name(weaponName)) {
+        *outCfg = make_sniper_support_default_cfg();
+        return outCfg->enabled;
     }
     *outCfg = isEnemy ? make_enemy_tuned_cfg(weaponName, cat) : g_globalCfg;
     return is_category_enabled(cat);
@@ -652,6 +706,33 @@ static void set_weapon_cfg_ex(const char* weaponName, const TracerConfig* cfg, b
 
 static void set_weapon_cfg(const char* weaponName, const TracerConfig* cfg) {
     set_weapon_cfg_ex(weaponName, cfg, true);
+}
+
+static bool find_builtin_weapon_default(const char* weaponName, TracerConfig* outCfg) {
+    if (!weaponName || !*weaponName || !outCfg) return false;
+    for (int i = 0; i < DEFAULT_WEAPON_PRESET_COUNT; ++i) {
+        const DefaultWeaponPreset* p = &kDefaultWeaponPresets[i];
+        if (_stricmp(p->name, weaponName) == 0) {
+            TracerConfig c = make_default_cfg();
+            c.enabled        = (p->enabled != 0);
+            c.nativeWave     = false;
+            c.everyN         = (int)p->everyN;
+            c.size           = (float)p->sizePct / 100.0f;
+            c.length         = (float)p->lengthPct / 100.0f;
+            c.animSpeed      = (float)p->animSpeedPct / 100.0f;
+            c.offsetSideCm   = 0.0f;
+            c.offsetFwdCm    = 0.0f;
+            c.offsetUpCm     = 0.0f;
+            c.offsetAngleDeg = 0.0f;
+            c.colorR         = (int)p->r;
+            c.colorG         = (int)p->g;
+            c.colorB         = (int)p->b;
+            clamp_cfg(&c);
+            *outCfg = c;
+            return true;
+        }
+    }
+    return false;
 }
 
 static void load_builtin_default_weapons(void) {
@@ -698,6 +779,7 @@ static void read_cfg_from_ini(const wchar_t* sec, TracerConfig* out, const Trace
     out->size           = (float)(int)GetPrivateProfileIntW(sec, L"size_pct", (int)lroundf(def->size * 100.0f), g_iniPath) / 100.0f;
     out->length         = (float)(int)GetPrivateProfileIntW(sec, L"length_pct", (int)lroundf(def->length * 100.0f), g_iniPath) / 100.0f;
     out->animSpeed      = (float)(int)GetPrivateProfileIntW(sec, L"anim_speed_pct", (int)lroundf(def->animSpeed * 100.0f), g_iniPath) / 100.0f;
+    out->waveWidth      = (float)(int)GetPrivateProfileIntW(sec, L"wave_width_pct", (int)lroundf(def->waveWidth * 100.0f), g_iniPath) / 100.0f;
     out->offsetSideCm   = (float)(int)GetPrivateProfileIntW(sec, L"offset_side_mm", (int)lroundf(def->offsetSideCm * 10.0f), g_iniPath) / 10.0f;
     out->offsetFwdCm    = (float)(int)GetPrivateProfileIntW(sec, L"offset_fwd_mm", (int)lroundf(def->offsetFwdCm * 10.0f), g_iniPath) / 10.0f;
     out->offsetUpCm     = (float)(int)GetPrivateProfileIntW(sec, L"offset_up_mm", (int)lroundf(def->offsetUpCm * 10.0f), g_iniPath) / 10.0f;
@@ -715,6 +797,7 @@ static void write_cfg_to_ini(const wchar_t* sec, const TracerConfig* c) {
     write_ini_int_sec(sec, L"size_pct",         (int)lroundf(c->size * 100.0f));
     write_ini_int_sec(sec, L"length_pct",       (int)lroundf(c->length * 100.0f));
     write_ini_int_sec(sec, L"anim_speed_pct",   (int)lroundf(c->animSpeed * 100.0f));
+    write_ini_int_sec(sec, L"wave_width_pct",   (int)lroundf(c->waveWidth * 100.0f));
     write_ini_int_sec(sec, L"offset_side_mm",   (int)lroundf(c->offsetSideCm * 10.0f));
     write_ini_int_sec(sec, L"offset_fwd_mm",    (int)lroundf(c->offsetFwdCm * 10.0f));
     write_ini_int_sec(sec, L"offset_up_mm",     (int)lroundf(c->offsetUpCm * 10.0f));
@@ -987,6 +1070,7 @@ static int hook_firearm_fire_pre(DK2ML_Regs* regs, void* user) {
     rs->dir             = unitDir;
     rs->spawnMs         = shotNowMs;
     rs->allowNativeWave = cfg.nativeWave;
+    rs->waveWidth       = cfg.waveWidth;
     if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
 
     if (!g_optEnabled || !activeForWeapon) return DK2ML_CALL_ORIGINAL;
@@ -1033,8 +1117,10 @@ static int hook_firearm_fire_pre(DK2ML_Regs* regs, void* user) {
     spawnedIdx = g_tracerNext;
     TracerStreak* tr = &g_tracers[spawnedIdx];
     g_tracerNext = (g_tracerNext + 1) % MAX_ACTIVE_TRACERS;
-    tr->active    = true;
-    tr->start     = startW;
+    tr->active      = true;
+    tr->isSniper    = is_sniper_support_weapon_name(wName);
+    tr->framesDrawn = 0;
+    tr->start       = startW;
     tr->dir       = dirW;
     tr->totalDist = travelDist;
     tr->size      = cfg.size;
@@ -1094,8 +1180,8 @@ static void hook_create_particles_post(DK2ML_Regs* regs, void* user) {
     if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
 }
 
-static const char* get_ps_template_name(void* ps) {
-    if (!ps || g_offPsTmplName < 0) return "";
+static const void* get_ps_template_ptr(void* ps) {
+    if (!ps) return NULL;
     const void* tmpl = NULL;
     if (g_offPsTemplate >= 0) {
         tmpl = *(const void* const*)((const uint8_t*)ps + g_offPsTemplate);
@@ -1110,8 +1196,31 @@ static const char* get_ps_template_name(void* ps) {
         }
         if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
     }
-    if (!tmpl) return "";
-    return read_hashed_str((const uint8_t*)tmpl + g_offPsTmplName);
+    return tmpl;
+}
+
+static bool is_sniper_particle_system(void* ps) {
+    const void* tmpl = get_ps_template_ptr(ps);
+    if (!tmpl) return false;
+
+    /* 1. Direct pointer match via ObjectLibrary::GetParticleTemplate (zero struct-offset dependency!) */
+    if (g_ppObjectLib && *g_ppObjectLib && g_fnGetParticleTmpl) {
+        static const char* const kSniperTmpls[] = {
+            "Tracer_Sniper", "NOTracer_Sniper_HRT", "Tracer_Sniper_CNM", "Tracer_Sniper_CNL"
+        };
+        void* lib = *g_ppObjectLib;
+        for (size_t i = 0; i < sizeof(kSniperTmpls) / sizeof(kSniperTmpls[0]); ++i) {
+            void* st = g_fnGetParticleTmpl(lib, kSniperTmpls[i]);
+            if (st && st == tmpl) return true;
+        }
+    }
+
+    /* 2. Fallback: read template name string if offset resolved */
+    if (g_offPsTmplName >= 0) {
+        const char* name = read_hashed_str((const uint8_t*)tmpl + g_offPsTmplName);
+        if (name && *name && str_contains_ci(name, "sniper")) return true;
+    }
+    return false;
 }
 
 /* Primary post-penetration trajectory sync + NBT/Distort Wave Sniper Support coexistence:
@@ -1124,22 +1233,22 @@ static int hook_set_tracers_transform_pre(DK2ML_Regs* regs, void* user) {
     const Vec3* disp  = (const Vec3*)DK2ML_Arg(regs, 2);
     if (!start || !disp) return DK2ML_CALL_ORIGINAL;
 
-    const char* tmplName = get_ps_template_name(ps);
-    bool isSniperTmpl = (tmplName && *tmplName && str_contains_ci(tmplName, "sniper"));
-    bool isTracerTmpl = (tmplName && *tmplName && str_contains_ci(tmplName, "tracer"));
+    bool isSniperTmpl = is_sniper_particle_system(ps);
 
     float actualDist = sqrtf(disp->x * disp->x + disp->y * disp->y + disp->z * disp->z);
-    bool validDist = isfinite(actualDist) && actualDist >= 0.25f && actualDist <= 120.0f;
+    float maxAllowedDist = isSniperTmpl ? 400.0f : 120.0f;
+    bool validDist = isfinite(actualDist) && actualDist >= 0.25f && actualDist <= maxAllowedDist;
     bool matchedExisting = false;
     bool matchedRecentShot = false;
     bool allowNativeWave = isSniperTmpl ? true : g_globalCfg.nativeWave;
+    float waveWidth = g_globalCfg.waveWidth;
 
     if (validDist) {
         Vec3 uDir = { disp->x / actualDist, disp->y / actualDist, disp->z / actualDist };
         uint64_t nowMs = GetTickCount64();
 
         if (g_lockInit) EnterCriticalSection(&g_tracerLock);
-        /* 1. Match recent Firearm::Fire shot to get exact per-weapon Distort Wave opt-in/out */
+        /* 1. Match recent Firearm::Fire shot to get exact per-weapon Distort Wave opt-in/out & width */
         uint64_t bestShotAge = 201ull;
         for (int i = 0; i < MAX_RECENT_SHOTS; ++i) {
             RecentShot* rs = &g_recentShots[i];
@@ -1156,6 +1265,7 @@ static int hook_set_tracers_transform_pre(DK2ML_Regs* regs, void* user) {
                 bestShotAge = age;
                 matchedRecentShot = true;
                 allowNativeWave = rs->allowNativeWave;
+                waveWidth = rs->waveWidth;
             }
         }
 
@@ -1195,9 +1305,12 @@ static int hook_set_tracers_transform_pre(DK2ML_Regs* regs, void* user) {
         /* 3. Off-map Sniper Support shot (uses Tracer_Sniper without an on-map Firearm::Fire match):
          * resolve "Sniper Support" config for both Distort Wave opt-in/out and TC 3D tracer! */
         if (!matchedRecentShot && isSniperTmpl) {
-            TracerConfig sCfg = g_globalCfg;
-            sCfg.enabled    = g_optSniperSupportTracer;
-            sCfg.nativeWave = true;
+            g_hasLastSniper   = true;
+            g_lastSniperStart = *start;
+            g_lastSniperDir   = uDir;
+            g_lastSniperDist  = actualDist;
+
+            TracerConfig sCfg = make_sniper_support_default_cfg();
             if (g_winOpen && g_uiSelectedIdx > 0 && _stricmp(g_uiWeapons[g_uiSelectedIdx], "Sniper Support") == 0) {
                 sCfg = g_editCfg;
             } else {
@@ -1207,14 +1320,17 @@ static int hook_set_tracers_transform_pre(DK2ML_Regs* regs, void* user) {
                 }
             }
             allowNativeWave = sCfg.nativeWave;
+            waveWidth = sCfg.waveWidth;
 
             if (g_optEnabled && !matchedExisting && g_optSniperSupportTracer && sCfg.enabled) {
                 Vec3 startW, dirW;
                 apply_tracer_offsets(start, &uDir, &sCfg, &startW, &dirW);
                 TracerStreak* tr = &g_tracers[g_tracerNext];
                 g_tracerNext = (g_tracerNext + 1) % MAX_ACTIVE_TRACERS;
-                tr->active    = true;
-                tr->start     = startW;
+                tr->active      = true;
+                tr->isSniper    = true;
+                tr->framesDrawn = 0;
+                tr->start       = startW;
                 tr->dir       = dirW;
                 tr->totalDist = actualDist;
                 tr->size      = sCfg.size;
@@ -1230,16 +1346,71 @@ static int hook_set_tracers_transform_pre(DK2ML_Regs* regs, void* user) {
     }
 
     /* Per-weapon Distort Wave / NBT coexistence filter:
-     * When Distort Wave loads after NBT, allow Distort Wave ONLY on weapons with nativeWave=ON
-     * (default: Sniper Support ON, small arms OFF -> user can opt-in/out per weapon in Editor!). */
-    if (g_optKeepSniperWaveOnly && isTracerTmpl && !allowNativeWave) {
+     * ParticleSystem::SetTracersTransform is ONLY called for bullet tracers.
+     * - If nativeWave=OFF: suppress native/Distort Wave trail completely.
+     * - If nativeWave=ON and bullet penetrated a wall: clip Distort Wave cleanly at the first wall
+     *   while TC's 3D tracer unit continues through the wall! */
+    if (g_optKeepSniperWaveOnly && !allowNativeWave) {
         static const Vec3 kHiddenStart = { 0.0f, -9999.0f, 0.0f };
         static const Vec3 kZeroDisp    = { 0.0f, 0.0f, 0.0f };
         DK2ML_SetArg(regs, 1, (uint64_t)(uintptr_t)&kHiddenStart);
         DK2ML_SetArg(regs, 2, (uint64_t)(uintptr_t)&kZeroDisp);
+    } else if (allowNativeWave && validDist) {
+        Vec3 uDirClip = { disp->x / actualDist, disp->y / actualDist, disp->z / actualDist };
+        float firstWallDist = trace_impact_distance(start, &uDirClip, actualDist);
+        if (firstWallDist > 0.25f && firstWallDist < actualDist - 0.15f) {
+            static Vec3 s_clampedDisps[16];
+            static int  s_clampedIdx = 0;
+            int ci = s_clampedIdx;
+            s_clampedIdx = (s_clampedIdx + 1) & 15;
+            s_clampedDisps[ci].x = uDirClip.x * firstWallDist;
+            s_clampedDisps[ci].y = uDirClip.y * firstWallDist;
+            s_clampedDisps[ci].z = uDirClip.z * firstWallDist;
+            DK2ML_SetArg(regs, 2, (uint64_t)(uintptr_t)&s_clampedDisps[ci]);
+        }
+    }
+
+    /* Save per-weapon waveWidth for post-hook scaling */
+    regs->scratch[0] = (allowNativeWave && ps) ? (uint64_t)(uintptr_t)ps : 0ull;
+    {
+        uint32_t wb = 0;
+        float ww = clamp_f(waveWidth, 0.20f, 3.00f);
+        memcpy(&wb, &ww, sizeof(wb));
+        regs->scratch[1] = (uint64_t)wb;
     }
 
     return DK2ML_CALL_ORIGINAL;
+}
+
+static void hook_set_tracers_transform_post(DK2ML_Regs* regs, void* user) {
+    (void)user;
+    void* ps = (void*)(uintptr_t)regs->scratch[0];
+    if (!ps) return;
+    uint32_t wb = (uint32_t)regs->scratch[1];
+    float ww = 1.0f;
+    memcpy(&ww, &wb, sizeof(ww));
+    if (fabsf(ww - 1.0f) < 0.01f) return;
+
+    if (g_offPsScale >= 0) {
+        float* sc = (float*)((uint8_t*)ps + g_offPsScale);
+        if (isfinite(*sc) && *sc > 0.05f && *sc < 20.0f) {
+            *sc *= ww;
+        }
+    }
+    if (g_offPsEmitters >= 0 && g_offListEmitterPtr >= 0 && g_offListEmitterCount >= 0 &&
+        g_szParticleEmitter > 0 && g_offEmitterScale >= 0) {
+        uint8_t* list = (uint8_t*)ps + g_offPsEmitters;
+        uint8_t* arr  = *(uint8_t**)(list + g_offListEmitterPtr);
+        int32_t  cnt  = *(const int32_t*)(list + g_offListEmitterCount);
+        if (arr && cnt > 0 && cnt < 32) {
+            for (int32_t i = 0; i < cnt; ++i) {
+                float* esc = (float*)(arr + (size_t)i * (size_t)g_szParticleEmitter + g_offEmitterScale);
+                if (isfinite(*esc) && *esc > 0.05f && *esc < 20.0f) {
+                    *esc *= ww;
+                }
+            }
+        }
+    }
 }
 
 /* Secondary penetration sync + Ricochet 3D tracer detection:
@@ -1319,7 +1490,7 @@ static void hook_raycast_post(DK2ML_Regs* regs, void* user) {
         if (g_tlsFireTracerIdx >= 0 && g_tlsFireTracerIdx < MAX_ACTIVE_TRACERS &&
             g_tracers[g_tlsFireTracerIdx].active) {
             TracerStreak parent = g_tracers[g_tlsFireTracerIdx];
-            float speedMps = 115.0f * clamp_f(parent.animSpeed, 0.20f, 3.00f);
+            float speedMps = 240.0f * clamp_f(parent.animSpeed, 0.20f, 3.00f);
             uint64_t delayMs = (uint64_t)((baseProj / speedMps) * 1000.0f);
 
             /* Avoid duplicate bounce tracers from back-to-back probe raycasts at the same point */
@@ -1335,8 +1506,10 @@ static void hook_raycast_post(DK2ML_Regs* regs, void* user) {
             if (!dup) {
                 TracerStreak* rt = &g_tracers[g_tracerNext];
                 g_tracerNext = (g_tracerNext + 1) % MAX_ACTIVE_TRACERS;
-                rt->active    = true;
-                rt->start     = rOrig;
+                rt->active      = true;
+                rt->isSniper    = false;
+                rt->framesDrawn = 0;
+                rt->start       = rOrig;
                 rt->dir       = unitRDir;
                 rt->totalDist = segDist;
                 rt->size      = clamp_f(parent.size * 0.85f, 0.30f, 3.00f);
@@ -1455,8 +1628,9 @@ static void draw_ground_parallel_tracer_3d(void* dl, void* gameClient, Vec2 disp
     int coreB = b + (255 - b) * 72 / 100;
 
     if (g_fnAddConvexPoly) {
-        const float widths[3]  = { 0.085f * sizeScale, 0.044f * sizeScale, 0.018f * sizeScale };
-        const uint32_t cols[3] = {
+        const float widths[3]    = { 0.085f * sizeScale, 0.044f * sizeScale, 0.018f * sizeScale };
+        const float minHalfPx[3] = { 2.4f, 1.3f, 0.7f };
+        const uint32_t cols[3]   = {
             rgba_u32(r, g, b, (int)(68.0f * alpha)),
             rgba_u32(r, g, b, (int)(205.0f * alpha)),
             rgba_u32(coreR, coreG, coreB, (int)(255.0f * alpha))
@@ -1466,6 +1640,10 @@ static void draw_ground_parallel_tracer_3d(void* dl, void* gameClient, Vec2 disp
         if (!project_world_to_screen(gameClient, tailW, disp, &pTailS)) return;
         if (!project_world_to_screen(gameClient, headW, disp, &pHeadS)) return;
 
+        float sdx = pHeadS.x - pTailS.x, sdy = pHeadS.y - pTailS.y;
+        float sLen = hypotf(sdx, sdy);
+        Vec2 sPerp = (sLen > 0.001f) ? (Vec2){ -sdy / sLen, sdx / sLen } : (Vec2){ 0.0f, 1.0f };
+
         for (int layer = 0; layer < 3; ++layer) {
             float hw = widths[layer];
             Vec3 leftW  = { shoulderW.x - hSide.x * hw, shoulderW.y, shoulderW.z - hSide.z * hw };
@@ -1473,6 +1651,17 @@ static void draw_ground_parallel_tracer_3d(void* dl, void* gameClient, Vec2 disp
             Vec2 pLeftS, pRightS;
             if (!project_world_to_screen(gameClient, leftW, disp, &pLeftS)) continue;
             if (!project_world_to_screen(gameClient, rightW, disp, &pRightS)) continue;
+
+            /* Prevent sub-pixel culling on zoomed-out cameras for slim pistol/rifle presets */
+            float halfPx = 0.5f * hypotf(pRightS.x - pLeftS.x, pRightS.y - pLeftS.y);
+            if (halfPx < minHalfPx[layer]) {
+                Vec2 mid = { 0.5f * (pLeftS.x + pRightS.x), 0.5f * (pLeftS.y + pRightS.y) };
+                float mh = minHalfPx[layer];
+                pLeftS.x  = mid.x - sPerp.x * mh;
+                pLeftS.y  = mid.y - sPerp.y * mh;
+                pRightS.x = mid.x + sPerp.x * mh;
+                pRightS.y = mid.y + sPerp.y * mh;
+            }
 
             Vec2 quad[4] = { pTailS, pLeftS, pHeadS, pRightS };
             g_fnAddConvexPoly(dl, quad, 4, cols[layer]);
@@ -1499,22 +1688,44 @@ static void render_active_tracers(void* dl, void* gameClient) {
         if (!tr->active) continue;
         if (nowMs < tr->spawnMs) continue; /* Wait until incoming tracer reaches ricochet impact point */
 
-        float speedMps = 115.0f * clamp_f(tr->animSpeed, 0.20f, 3.00f);
-        float baseLenM = 2.4f * clamp_f(tr->length, 0.30f, 3.00f);
+        float speedMps = 240.0f * clamp_f(tr->animSpeed, 0.20f, 3.00f);
+        float baseLenM = 3.2f * clamp_f(tr->length, 0.20f, 3.00f);
+        if (tr->isSniper && tr->totalDist > 1.0f) {
+            float minSniperSpeed = tr->totalDist / 0.085f;
+            if (minSniperSpeed > speedMps) {
+                float boost = minSniperSpeed / speedMps;
+                speedMps = minSniperSpeed;
+                baseLenM *= clamp_f(sqrtf(boost), 1.0f, 2.2f);
+            }
+        }
         float elapsedSec = (float)(nowMs - tr->spawnMs) * 0.001f;
         float headDist = elapsedSec * speedMps;
         float tailDist = headDist - baseLenM;
+        float alpha = 1.0f;
 
         if (tailDist >= tr->totalDist || elapsedSec > 3.0f) {
+            /* Guarantee at least 2 visible frames for short-range CQB shots (e.g. <6m at 50-60 FPS)
+             * so fast tracers never expire before being drawn on screen. */
+            if (tr->framesDrawn < 2 && tr->totalDist >= 0.30f && elapsedSec <= 3.0f) {
+                headDist = tr->totalDist;
+                float visLen = (tr->framesDrawn == 0) ? baseLenM : (baseLenM * 0.55f);
+                tailDist = headDist - visLen;
+                if (tailDist < 0.0f) tailDist = 0.0f;
+                alpha = (tr->framesDrawn == 0) ? 1.0f : 0.60f;
+            } else {
+                tr->active = false;
+                continue;
+            }
+        } else {
+            if (headDist > tr->totalDist) headDist = tr->totalDist;
+            if (tailDist < 0.0f) tailDist = 0.0f;
+            float remainFrac = clamp_f((tr->totalDist - tailDist) / baseLenM, 0.0f, 1.0f);
+            alpha = clamp_f(remainFrac * 1.25f, 0.0f, 1.0f);
+        }
+        if (headDist - tailDist < 0.05f) {
             tr->active = false;
             continue;
         }
-        if (headDist > tr->totalDist) headDist = tr->totalDist;
-        if (tailDist < 0.0f) tailDist = 0.0f;
-        if (headDist - tailDist < 0.05f) continue;
-
-        float remainFrac = clamp_f((tr->totalDist - tailDist) / baseLenM, 0.0f, 1.0f);
-        float alpha = clamp_f(remainFrac * 1.25f, 0.0f, 1.0f);
 
         Vec3 pTailW = {
             tr->start.x + tr->dir.x * tailDist,
@@ -1529,6 +1740,7 @@ static void render_active_tracers(void* dl, void* gameClient) {
 
         draw_ground_parallel_tracer_3d(dl, gameClient, disp, pTailW, pHeadW, tr->dir,
                                        tr->size, tr->r, tr->g, tr->b, alpha);
+        if (tr->framesDrawn < 255) tr->framesDrawn++;
     }
     if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
 }
@@ -1600,45 +1812,175 @@ static void render_live_sample_preview(void* dl, void* gameClient) {
     if (!g_winOpen || !dl || !gameClient || !g_humanListPtr || g_offListHead < 0) return;
 
     const char* targetWeapon = (g_uiSelectedIdx > 0) ? g_uiWeapons[g_uiSelectedIdx] : NULL;
+    bool isSniperSupport = (targetWeapon && _stricmp(targetWeapon, "Sniper Support") == 0);
     uint32_t selId = get_selected_human_id();
+    Vec2 disp = get_display_size();
 
-    void* bestHuman = NULL;
-    void* node = *(void* const*)((const uint8_t*)g_humanListPtr + g_offListHead);
-    int guard = 0;
-    while (node && guard++ < 512) {
-        void* h = *(void* const*)((const uint8_t*)node + g_offListOwner);
-        node = *(void* const*)((const uint8_t*)node + g_offListNext);
-        if (!h) continue;
-        if (g_offEntityHealth >= 0 && *(const float*)((const uint8_t*)h + g_offEntityHealth) <= 0.0f) continue;
+    Vec3 baseOrigin = { 0.0f, 0.0f, 0.0f };
+    Vec3 baseDir    = { 1.0f, 0.0f, 0.0f };
+    float maxTravel = 12.0f;
+    bool hasPreview = false;
 
-        Vec3 tmpO, tmpD;
-        const char* wName = NULL;
-        if (!compute_human_muzzle(h, &tmpO, &tmpD, &wName, NULL)) continue;
+    if (isSniperSupport) {
+        /* Exception for off-map Sniper Support:
+         * 1) Prefer the map's actual SniperPosition_Client entity (exact map-specific sniper vantage
+         *    origin + live green reticle target position) so the sample rides right along the map's
+         *    real green sniper laser line into the target!
+         * 2) Otherwise use the last observed Sniper Support shot's visible on-screen segment.
+         * 3) Final fallback: selected/alive operator's forward sightline. */
+        bool lineOk = false;
+        Vec3 sStart = { 0.0f, 0.0f, 0.0f }, sDir = { 1.0f, 0.0f, 0.0f };
+        float sDist = 0.0f;
 
-        uint32_t hid = (g_offEntityId >= 0) ? *(const uint32_t*)((const uint8_t*)h + g_offEntityId) : 0;
-        if (targetWeapon) {
-            if (_stricmp(wName, targetWeapon) != 0) continue;
-            bestHuman = h;
-            if (selId && hid == selId) break;
-        } else {
-            if (!bestHuman) bestHuman = h;
-            if (selId && hid == selId) { bestHuman = h; break; }
+        if (g_sniperPosListPtr && g_offSniperListHead >= 0 && g_offSniperListOwner >= 0 && g_offEntityOrigin >= 0) {
+            void* node = *(void* const*)((const uint8_t*)g_sniperPosListPtr + g_offSniperListHead);
+            int guard = 0;
+            while (node && guard++ < 32) {
+                void* sp = *(void* const*)((const uint8_t*)node + g_offSniperListOwner);
+                node = (g_offSniperListNext >= 0) ? *(void* const*)((const uint8_t*)node + g_offSniperListNext) : NULL;
+                if (!sp) continue;
+                Vec3 spOrig = *(const Vec3*)((const uint8_t*)sp + g_offEntityOrigin);
+                if (!isfinite(spOrig.x) || !isfinite(spOrig.y) || !isfinite(spOrig.z)) continue;
+
+                if (g_offSniperTargetPos >= 0) {
+                    Vec3 tPos = *(const Vec3*)((const uint8_t*)sp + g_offSniperTargetPos);
+                    if (isfinite(tPos.x) && isfinite(tPos.y) && isfinite(tPos.z)) {
+                        float dx = tPos.x - spOrig.x, dy = tPos.y - spOrig.y, dz = tPos.z - spOrig.z;
+                        float d  = sqrtf(dx * dx + dy * dy + dz * dz);
+                        if (d > 1.0f && d < 500.0f) {
+                            sStart = spOrig;
+                            sDir   = (Vec3){ dx / d, dy / d, dz / d };
+                            sDist  = d;
+                            lineOk = true;
+                            break;
+                        }
+                    }
+                }
+                if (!lineOk && g_offEntityForward >= 0) {
+                    Vec3 fwd = *(const Vec3*)((const uint8_t*)sp + g_offEntityForward);
+                    float fl = sqrtf(fwd.x * fwd.x + fwd.y * fwd.y + fwd.z * fwd.z);
+                    if (fl > 0.001f) {
+                        sStart = spOrig;
+                        sDir   = (Vec3){ fwd.x / fl, fwd.y / fl, fwd.z / fl };
+                        sDist  = 80.0f;
+                        lineOk = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!lineOk) {
+            if (g_lockInit) EnterCriticalSection(&g_tracerLock);
+            if (g_hasLastSniper && g_lastSniperDist > 1.0f) {
+                lineOk = true;
+                sStart = g_lastSniperStart;
+                sDir   = g_lastSniperDir;
+                sDist  = g_lastSniperDist;
+            }
+            if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
+        }
+
+        if (lineOk) {
+            /* Walk along the sniper's real laser line to find the visible on-screen segment
+             * ending at the target (so the preview appears inside the visible map, never in black void). */
+            float firstVis = -1.0f, lastVis = -1.0f;
+            float marginX = 60.0f, marginY = 60.0f;
+            for (float t = 0.0f; t <= sDist; t += 0.5f) {
+                Vec3 p = { sStart.x + sDir.x * t, sStart.y + sDir.y * t, sStart.z + sDir.z * t };
+                Vec2 sc;
+                if (project_world_to_screen(gameClient, p, disp, &sc) &&
+                    sc.x >= marginX && sc.x <= disp.x - marginX &&
+                    sc.y >= marginY && sc.y <= disp.y - marginY) {
+                    if (firstVis < 0.0f) firstVis = t;
+                    lastVis = t;
+                }
+            }
+            if (firstVis >= 0.0f && (lastVis - firstVis) >= 2.0f) {
+                /* Anchor near the target end (last 14m of visible line) so it sits right over the lit map area */
+                float segLen = lastVis - firstVis;
+                if (segLen > 14.0f) firstVis = lastVis - 14.0f;
+                baseOrigin.x = sStart.x + sDir.x * firstVis;
+                baseOrigin.y = sStart.y + sDir.y * firstVis;
+                baseOrigin.z = sStart.z + sDir.z * firstVis;
+                baseDir      = sDir;
+                maxTravel    = clamp_f(lastVis - firstVis, 2.0f, 16.0f);
+                hasPreview   = true;
+            }
+        }
+
+        if (!hasPreview) {
+            void* anchorHuman = NULL;
+            void* node = *(void* const*)((const uint8_t*)g_humanListPtr + g_offListHead);
+            int guard = 0;
+            while (node && guard++ < 512) {
+                void* h = *(void* const*)((const uint8_t*)node + g_offListOwner);
+                node = *(void* const*)((const uint8_t*)node + g_offListNext);
+                if (!h) continue;
+                if (g_offEntityHealth >= 0 && *(const float*)((const uint8_t*)h + g_offEntityHealth) <= 0.0f) continue;
+                if (!anchorHuman) anchorHuman = h;
+                uint32_t hid = (g_offEntityId >= 0) ? *(const uint32_t*)((const uint8_t*)h + g_offEntityId) : 0;
+                if (selId && hid == selId) { anchorHuman = h; break; }
+            }
+            if (anchorHuman && g_offEntityOrigin >= 0) {
+                Vec3 pos = *(const Vec3*)((const uint8_t*)anchorHuman + g_offEntityOrigin);
+                Vec3 aim = { 1.0f, 0.0f, 0.0f };
+                if (g_offHumanAimDir >= 0 && g_offDirInterpCurrent >= 0) {
+                    aim = *(const Vec3*)((const uint8_t*)anchorHuman + g_offHumanAimDir + g_offDirInterpCurrent);
+                } else if (g_offEntityForward >= 0) {
+                    aim = *(const Vec3*)((const uint8_t*)anchorHuman + g_offEntityForward);
+                }
+                float aLen = hypotf(aim.x, aim.z);
+                if (aLen > 0.001f) { aim.x /= aLen; aim.y = 0.0f; aim.z /= aLen; }
+                else { aim.x = 1.0f; aim.y = 0.0f; aim.z = 0.0f; }
+
+                baseOrigin.x = pos.x + aim.x * 1.0f;
+                baseOrigin.y = pos.y + 1.35f;
+                baseOrigin.z = pos.z + aim.z * 1.0f;
+                baseDir      = aim;
+                maxTravel    = 12.0f;
+                hasPreview   = true;
+            }
+        }
+    } else {
+        void* bestHuman = NULL;
+        void* node = *(void* const*)((const uint8_t*)g_humanListPtr + g_offListHead);
+        int guard = 0;
+        while (node && guard++ < 512) {
+            void* h = *(void* const*)((const uint8_t*)node + g_offListOwner);
+            node = *(void* const*)((const uint8_t*)node + g_offListNext);
+            if (!h) continue;
+            if (g_offEntityHealth >= 0 && *(const float*)((const uint8_t*)h + g_offEntityHealth) <= 0.0f) continue;
+
+            Vec3 tmpO, tmpD;
+            const char* wName = NULL;
+            if (!compute_human_muzzle(h, &tmpO, &tmpD, &wName, NULL)) continue;
+
+            uint32_t hid = (g_offEntityId >= 0) ? *(const uint32_t*)((const uint8_t*)h + g_offEntityId) : 0;
+            if (targetWeapon) {
+                if (_stricmp(wName, targetWeapon) != 0) continue;
+                bestHuman = h;
+                if (selId && hid == selId) break;
+            } else {
+                if (!bestHuman) bestHuman = h;
+                if (selId && hid == selId) { bestHuman = h; break; }
+            }
+        }
+        if (bestHuman && compute_human_muzzle(bestHuman, &baseOrigin, &baseDir, NULL, NULL)) {
+            hasPreview = true;
         }
     }
 
-    if (!bestHuman) return;
-
-    Vec3 baseOrigin, baseDir;
-    if (!compute_human_muzzle(bestHuman, &baseOrigin, &baseDir, NULL, NULL)) return;
+    if (!hasPreview) return;
 
     Vec3 startW, dirW;
     apply_tracer_offsets(&baseOrigin, &baseDir, &g_editCfg, &startW, &dirW);
 
-    float maxTravel = trace_impact_distance(&startW, &dirW, 12.0f);
+    if (!isSniperSupport) {
+        maxTravel = trace_impact_distance(&startW, &dirW, 12.0f);
+    }
     if (maxTravel < 1.5f) maxTravel = 1.5f;
-    float sampleLenM = 2.4f * clamp_f(g_editCfg.length, 0.30f, 3.00f);
-
-    Vec2 disp = get_display_size();
+    float sampleLenM = 3.2f * clamp_f(g_editCfg.length, 0.20f, 3.00f);
     if (!g_optSampleAnim) {
         /* Fixed at muzzle origin for precise offset/angle/size/color tuning */
         float fixedLen = (sampleLenM < maxTravel) ? sampleLenM : maxTravel;
@@ -1718,11 +2060,10 @@ static void load_edit_target(int idx) {
             g_editCfg = g_weaponCfgs[found].cfg;
             g_editIsCustom = true;
         } else {
-            g_editCfg = g_globalCfg;
             if (_stricmp(g_uiWeapons[g_uiSelectedIdx], "Sniper Support") == 0) {
-                g_editCfg.enabled    = g_optSniperSupportTracer;
-                g_editCfg.nativeWave = true;
+                g_editCfg = make_sniper_support_default_cfg();
             } else {
+                g_editCfg = g_globalCfg;
                 g_editCfg.enabled = is_category_enabled(g_uiWeaponCats[g_uiSelectedIdx]);
             }
             g_editIsCustom = false;
@@ -1887,7 +2228,7 @@ static void render_editor_window(void* dl) {
 
     Vec2 disp = get_display_size();
     const float winW = 430.0f;
-    const float winH = 594.0f;
+    const float winH = 618.0f;
     if (!g_winPosInit) {
         g_winX = 60.0f;
         g_winY = (disp.y - winH) * 0.5f;
@@ -2085,15 +2426,19 @@ static void render_editor_window(void* dl) {
     cy += 24.0f;
 
     snprintf(vbuf, sizeof(vbuf), "%.2fx", g_editCfg.size);
-    draw_slider_float(dl, 15, x + pad, cy, innerW, "Tracer Size", vbuf, &g_editCfg.size, 0.30f, 3.00f, mx, my, lmbPressed);
+    draw_slider_float(dl, 15, x + pad, cy, innerW, "Tracer Size", vbuf, &g_editCfg.size, 0.15f, 3.00f, mx, my, lmbPressed);
     cy += 24.0f;
 
     snprintf(vbuf, sizeof(vbuf), "%.2fx", g_editCfg.length);
-    draw_slider_float(dl, 16, x + pad, cy, innerW, "Tracer Length", vbuf, &g_editCfg.length, 0.30f, 3.00f, mx, my, lmbPressed);
+    draw_slider_float(dl, 16, x + pad, cy, innerW, "Tracer Length", vbuf, &g_editCfg.length, 0.20f, 3.00f, mx, my, lmbPressed);
     cy += 24.0f;
 
     snprintf(vbuf, sizeof(vbuf), "%.2fx", g_editCfg.animSpeed);
     draw_slider_float(dl, 17, x + pad, cy, innerW, "Anim Speed", vbuf, &g_editCfg.animSpeed, 0.20f, 3.00f, mx, my, lmbPressed);
+    cy += 24.0f;
+
+    snprintf(vbuf, sizeof(vbuf), "%.2fx", g_editCfg.waveWidth);
+    draw_slider_float(dl, 18, x + pad, cy, innerW, "Distort Wave Width", vbuf, &g_editCfg.waveWidth, 0.20f, 3.00f, mx, my, lmbPressed);
     cy += 28.0f;
 
     /* Embedded RGB Color Picker (Spectrum + Luminance Bar + Presets) */
@@ -2208,10 +2553,43 @@ static void render_editor_window(void* dl) {
         } else if (hit_rect(mx, my, scX, btnY, scX + scW, btnY + 26.0f)) {
             commit_edit_and_save(true);
         } else if (hit_rect(mx, my, rstX, btnY, rstX + rstW, btnY + 26.0f)) {
-            g_editCfg = make_default_cfg();
+            if (g_uiSelectedIdx == 0) {
+                g_editCfg = make_default_cfg();
+                g_editCfg.enabled = true;
+                g_editCfg.nativeWave = false;
+                g_optEnabled = true;
+                g_globalCfg = g_editCfg;
+                g_globalCfg.enabled = false;
+                g_editIsCustom = false;
+                save_settings();
+                snprintf(g_statusMsg, sizeof(g_statusMsg), "Reset [Global] to defaults");
+            } else {
+                const char* wn = g_uiWeapons[g_uiSelectedIdx];
+                TracerConfig builtinDef;
+                if (_stricmp(wn, "Sniper Support") == 0) {
+                    remove_weapon_cfg(wn);
+                    g_editCfg = make_sniper_support_default_cfg();
+                    g_editIsCustom = false;
+                    save_settings();
+                    snprintf(g_statusMsg, sizeof(g_statusMsg), "Reset Sniper Support to default");
+                } else if (find_builtin_weapon_default(wn, &builtinDef)) {
+                    set_weapon_cfg_ex(wn, &builtinDef, false);
+                    g_editCfg = builtinDef;
+                    g_editIsCustom = false;
+                    save_settings();
+                    snprintf(g_statusMsg, sizeof(g_statusMsg), "Reset %s to built-in default", wn);
+                } else {
+                    remove_weapon_cfg(wn);
+                    g_editCfg = g_globalCfg;
+                    g_editCfg.enabled = is_category_enabled(g_uiWeaponCats[g_uiSelectedIdx]);
+                    g_editIsCustom = false;
+                    save_settings();
+                    snprintf(g_statusMsg, sizeof(g_statusMsg), "Reset %s to Global default", wn);
+                }
+            }
             rgb_to_hsl(g_editCfg.colorR, g_editCfg.colorG, g_editCfg.colorB, &g_editHue, &g_editSat, &g_editLum);
-            g_editDirty = true;
-            if (g_uiSelectedIdx > 0) g_editIsCustom = true;
+            g_editDirty = false;
+            g_statusUntilMs = GetTickCount64() + 2200ull;
         }
     }
 }
@@ -2286,6 +2664,7 @@ static void on_map_loaded(const DK2ML_Event* ev, void* user) {
     g_psTmplNext = 0;
     memset(g_recentShots, 0, sizeof(g_recentShots));
     g_recentShotNext = 0;
+    g_hasLastSniper  = false;
     if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
 }
 
@@ -2322,16 +2701,19 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
 
     g_ppGameServer       = (void**)api->ResolveSymbol("g_pGameServer");
     g_ppGameInput        = (void**)api->ResolveSymbol("g_pGameInput");
+    g_ppObjectLib        = (void**)api->ResolveSymbol("g_pObjectLibrary");
     g_humanListPtr       = api->ResolveSymbol("?typeList@Human_Server@@2V?$LinkedList@VHuman_Server@@@@A");
     g_clientHumanListPtr = api->ResolveSymbol("?typeList@Human_Client@@2V?$LinkedList@VHuman_Client@@@@A");
+    g_sniperPosListPtr   = api->ResolveSymbol("?typeList@SniperPosition_Client@@2V?$LinkedList@VSniperPosition_Client@@@@A");
     g_fnFirearmFire      = api->ResolveSymbol("Firearm::Fire");
     g_fnFirearmReload    = api->ResolveSymbol("Firearm::Reload");
-    g_fnRaycastMulti     = api->ResolveSymbol("CollisionWorld::Raycast");
+    g_fnRaycastMulti     = api->ResolveSymbol("CollisionWorld::RaycastMultipleHitsBounded");
     g_fnSetTracersTr     = api->ResolveSymbol("ParticleSystem::SetTracersTransform");
     g_fnCreateParts      = api->ResolveSymbol("GameRenderer::CreateParticles");
     g_fnRaycastClosest   = (FnRaycastClosest)api->ResolveSymbol("?RaycastClosestHit@CollisionWorld@@QEBA_NAEBUsRaycastParams@1@AEAUsRaycastResult@1@@Z");
     g_fnGetSelectedHuman = (FnGetSelectedHuman)api->ResolveSymbol("?GetSelectedHuman@GameInput@@QEBAPEBVHuman_Client@@XZ");
     g_fnGetMuzzlePoint   = (FnGetFirearmMuzzlePoint)api->ResolveSymbol("?GetFirearmMuzzlePoint@Human_Client@@QEBA?AVVector3@@XZ");
+    g_fnGetParticleTmpl  = (FnGetParticleTemplate)api->ResolveSymbol("?GetParticleTemplate@ObjectLibrary@@QEAAPEAUParticleSystem_Template@@PEBD@Z");
 
     g_offGameCommonColWorld = api->GetFieldOffset("GameCommon", "m_pCollisionWorld");
     g_offGameClientCamera   = api->GetFieldOffset("GameClient", "m_camera");
@@ -2343,6 +2725,12 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
     g_offClientListHead     = api->GetFieldOffset("LinkedList<Human_Client>", "head");
     g_offClientListNext     = api->GetFieldOffset("LinkedList<Human_Client>", "next");
     g_offClientListOwner    = api->GetFieldOffset("LinkedList<Human_Client>", "owner");
+    g_offSniperListHead     = api->GetFieldOffset("LinkedList<SniperPosition_Client>", "head");
+    g_offSniperListNext     = api->GetFieldOffset("LinkedList<SniperPosition_Client>", "next");
+    g_offSniperListOwner    = api->GetFieldOffset("LinkedList<SniperPosition_Client>", "owner");
+    g_offSniperTargetPos    = api->GetFieldOffset("SniperPosition_Client", "m_targetPosition");
+    if (g_offSniperTargetPos < 0) g_offSniperTargetPos = api->GetFieldOffset("SniperPosition_Client", "m_targetOrigin");
+    if (g_offSniperTargetPos < 0) g_offSniperTargetPos = api->GetFieldOffset("SniperPosition_Client", "m_target");
     g_offEntityId           = api->GetFieldOffset("Entity_Common", "m_id");
     g_offEntityHealth       = api->GetFieldOffset("Entity_Common", "m_health");
     g_offEntityOrigin       = api->GetFieldOffset("Entity_Common", "m_origin");
@@ -2371,7 +2759,15 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
     g_rayResultSize         = api->GetTypeSize("CollisionWorld::sRaycastResult");
     g_offRendererPartsPool  = api->GetFieldOffset("GameRenderer", "m_particlesPool");
     g_offPsTemplate         = api->GetFieldOffset("ParticleSystem", "m_pTemplate");
-    g_offPsTmplName         = api->GetFieldOffset("ParticleSystem_Template", "name");
+    g_offPsTmplName         = api->GetFieldOffset("ParticleSystem_Template", "m_name");
+    if (g_offPsTmplName < 0) g_offPsTmplName = api->GetFieldOffset("ParticleSystem_Template", "name");
+    if (g_offPsTmplName < 0) g_offPsTmplName = api->GetFieldOffset("ParticleSystem_Template", "m_strName");
+    g_offPsScale            = api->GetFieldOffset("ParticleSystem", "m_scale");
+    g_offPsEmitters         = api->GetFieldOffset("ParticleSystem", "m_emitters");
+    g_offListEmitterPtr     = api->GetFieldOffset("List<ParticleEmitter>", "m_list");
+    g_offListEmitterCount   = api->GetFieldOffset("List<ParticleEmitter>", "m_elements");
+    g_szParticleEmitter     = api->GetTypeSize("ParticleEmitter");
+    g_offEmitterScale       = api->GetFieldOffset("ParticleEmitter", "m_scale");
 
     api->GetEnumValue("eEquipmentType", "EQP_FIREARM", &g_eqpTypeFirearm);
     api->GetEnumValue("eHumanType", "HUMAN_BADGUY", &g_humanTypeBadGuy);
@@ -2402,14 +2798,14 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
         install_hook(g_fnFirearmReload, hook_firearm_reload_pre, NULL, "Firearm::Reload");
     }
     if (g_fnSetTracersTr) {
-        install_hook(g_fnSetTracersTr, hook_set_tracers_transform_pre, NULL, "ParticleSystem::SetTracersTransform");
+        install_hook(g_fnSetTracersTr, hook_set_tracers_transform_pre, hook_set_tracers_transform_post, "ParticleSystem::SetTracersTransform");
     }
-    if (g_fnCreateParts && g_offRendererPartsPool >= 0 && g_offPsTemplate < 0) {
+    if (g_fnCreateParts && g_offRendererPartsPool >= 0) {
         install_hook(g_fnCreateParts, hook_create_particles_pre, hook_create_particles_post, "GameRenderer::CreateParticles");
     }
     if (g_fnRaycastMulti && g_rayResultSize > 0 && g_offRayParamsOrigin >= 0 && g_offRayParamsDir >= 0 &&
         g_offRayParamsDist >= 0 && g_offRayResultDist >= 0 && g_offRayResultBlocking >= 0) {
-        install_hook(g_fnRaycastMulti, hook_raycast_pre, hook_raycast_post, "CollisionWorld::Raycast");
+        install_hook(g_fnRaycastMulti, hook_raycast_pre, hook_raycast_post, "CollisionWorld::RaycastMultipleHitsBounded");
     }
 
     api->Subscribe(DK2ML_EVENT_FRAME, on_frame, NULL);
@@ -2542,10 +2938,10 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
         api->AddOption(&opts[i]);
     }
 
-    api->Log("%s %s ready (enabled=%d, cats[mg=%d,ar=%d,dmr=%d,smg=%d,pis=%d,sg=%d], customWeapons=%d)",
+    api->Log("%s %s ready (enabled=%d, rayMulti=%d, raySz=%d, sniperList=%d, sniperTgtOff=%d, customWeapons=%d)",
              MOD_NAME, MOD_VERSION, g_optEnabled ? 1 : 0,
-             g_optCatMg ? 1 : 0, g_optCatRifle ? 1 : 0, g_optCatDmr ? 1 : 0,
-             g_optCatSmg ? 1 : 0, g_optCatPistol ? 1 : 0, g_optCatShotgun ? 1 : 0,
+             g_fnRaycastMulti ? 1 : 0, g_rayResultSize,
+             g_sniperPosListPtr ? 1 : 0, g_offSniperTargetPos,
              g_weaponCfgCount);
     return 0;
 }
