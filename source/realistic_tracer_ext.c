@@ -179,6 +179,8 @@ static int32_t g_offEntityForward      = -1;
 static int32_t g_offHumanMoveFlags     = -1;
 static int32_t g_offHumanType          = -1;
 static int32_t g_offHumanAimDir        = -1;
+static int32_t g_offHumanInventory     = -1;
+static int32_t g_offInvEquipment       = -1;
 static int32_t g_offHumanEquipped      = -1;
 static int32_t g_offDirInterpCurrent   = -1;
 static int32_t g_offEqpTemplate        = -1;
@@ -348,6 +350,9 @@ static char      g_uiWeapons[MAX_UI_WEAPONS][128]; /* index 0 is "[ Global ]" */
 static WeaponCat g_uiWeaponCats[MAX_UI_WEAPONS];
 static int       g_uiWeaponCount = 1;
 static int       g_uiSelectedIdx = 0;
+static bool      g_lastInGame      = false;
+static int       g_menuCatFilter   = 0; /* 0=All, 1=Rifles, 2=DMR/Snipers, 3=MGs, 4=SMGs, 5=Pistols, 6=Shotguns, 7=Customized */
+static int       g_menuFactionFilter = 0; /* 0=All, 1=Friendly, 2=Enemies */
 static TracerConfig g_editCfg;
 static bool  g_editIsCustom  = false;
 static bool  g_editDirty     = false;
@@ -537,11 +542,21 @@ static WeaponCat classify_firearm(const void* firearm) {
     const char* cat  = (g_offEqpTmplCategory >= 0) ? read_hashed_str((const uint8_t*)tmpl + g_offEqpTmplCategory) : "";
     const char* name = (g_offEqpTmplName >= 0)     ? read_hashed_str((const uint8_t*)tmpl + g_offEqpTmplName) : "";
 
-    /* Hard exclusions: RPGs, recoilless rifles, launchers, melee, drones, rangefinders, lesslethal */
+    /* Hard exclusions: RPGs, launchers, melee, drones, rangefinders, lesslethal, breachers, eyewear/NVG, utilities */
     if (cat && *cat) {
         if (str_contains_ci(cat, "rpg") || str_contains_ci(cat, "launcher") ||
             str_contains_ci(cat, "melee") || str_contains_ci(cat, "knife") ||
-            str_contains_ci(cat, "rangefinder") || str_contains_ci(cat, "lesslethal")) {
+            str_contains_ci(cat, "rangefinder") || str_contains_ci(cat, "lesslethal") ||
+            str_contains_ci(cat, "breach") || str_contains_ci(cat, "utility") ||
+            str_contains_ci(cat, "handheld") || str_contains_ci(cat, "tool") ||
+            str_contains_ci(cat, "nvg") || str_contains_ci(cat, "goggle") ||
+            str_contains_ci(cat, "glasses") || str_contains_ci(cat, "eyewear") ||
+            str_contains_ci(cat, "armor") || str_contains_ci(cat, "helmet") ||
+            str_contains_ci(cat, "shield") || str_contains_ci(cat, "explosive") ||
+            str_contains_ci(cat, "grenade") || str_contains_ci(cat, "taser") ||
+            str_contains_ci(cat, "stun") || str_contains_ci(cat, "rocket") ||
+            str_contains_ci(cat, "flare") || str_contains_ci(cat, "spy") ||
+            str_contains_ci(cat, "camera")) {
             return WCAT_NONE;
         }
     }
@@ -549,7 +564,17 @@ static WeaponCat classify_firearm(const void* firearm) {
         if (str_contains_ci(name, "AT4") || str_contains_ci(name, "RPG") ||
             str_contains_ci(name, "CarlGustav") || str_contains_ci(name, "M320") ||
             str_contains_ci(name, "M79") || str_contains_ci(name, "M72") ||
-            str_contains_ci(name, "MAAWS") || str_contains_ci(name, "Drone")) {
+            str_contains_ci(name, "MAAWS") || str_contains_ci(name, "Drone") ||
+            str_contains_ci(name, "Breacher") || str_contains_ci(name, "Breaching") ||
+            str_contains_ci(name, "Masterkey") || str_contains_ci(name, "NVG") ||
+            str_contains_ci(name, "Goggle") || str_contains_ci(name, "PVS") ||
+            str_contains_ci(name, "GPNVG") || str_contains_ci(name, "Glasses") ||
+            str_contains_ci(name, "Eyewear") || str_contains_ci(name, "Helmet") ||
+            str_contains_ci(name, "Armor") || str_contains_ci(name, "Shield") ||
+            str_contains_ci(name, "Taser") || str_contains_ci(name, "Flare") ||
+            str_contains_ci(name, "SpyCam") || str_contains_ci(name, "Lockpick") ||
+            str_contains_ci(name, "Cutter") || str_contains_ci(name, "Hammer") ||
+            str_contains_ci(name, "Torch")) {
             return WCAT_NONE;
         }
     }
@@ -2320,7 +2345,10 @@ static void load_edit_target(int idx) {
         int found = find_weapon_cfg_idx(g_uiWeapons[g_uiSelectedIdx]);
         if (found >= 0) {
             g_editCfg = g_weaponCfgs[found].cfg;
-            g_editIsCustom = true;
+            g_editIsCustom = g_weaponCfgs[found].userModified;
+            if (!g_editIsCustom && is_category_enabled(g_uiWeaponCats[g_uiSelectedIdx])) {
+                g_editCfg.enabled = true;
+            }
         } else {
             if (_stricmp(g_uiWeapons[g_uiSelectedIdx], "Sniper Support") == 0) {
                 g_editCfg = make_sniper_support_default_cfg();
@@ -2335,38 +2363,122 @@ static void load_edit_target(int idx) {
     g_editDirty = false;
 }
 
+static WeaponCat classify_preset_cat(const DefaultWeaponPreset* p) {
+    if (!p) return WCAT_RIFLE;
+    if (str_contains_ci(p->name, "BrowningHP") || p->sizePct == 22) return WCAT_PISTOL;
+    if (p->sizePct == 24) return WCAT_SMG;
+    if (p->sizePct == 32 && p->everyN == 1) return WCAT_SHOTGUN;
+    if (p->sizePct == 42 ||
+        (p->sizePct == 34 && p->animSpeedPct == 112) ||
+        (p->sizePct == 50 && p->animSpeedPct == 135)) {
+        return WCAT_MG;
+    }
+    if ((p->sizePct == 34 && p->animSpeedPct == 120) ||
+        p->sizePct == 40 ||
+        (p->sizePct == 50 && p->animSpeedPct == 158)) {
+        return WCAT_DMR;
+    }
+    return WCAT_RIFLE;
+}
+
+static bool menu_filter_matches(int filterIdx, WeaponCat cat, bool isCustom) {
+    switch (filterIdx) {
+        case 0: return true;
+        case 1: return cat == WCAT_RIFLE;
+        case 2: return cat == WCAT_DMR;
+        case 3: return cat == WCAT_MG;
+        case 4: return cat == WCAT_SMG;
+        case 5: return cat == WCAT_PISTOL;
+        case 6: return cat == WCAT_SHOTGUN;
+        case 7: return isCustom;
+        default: return true;
+    }
+}
+
+static const char* menu_filter_label(int filterIdx) {
+    switch (filterIdx) {
+        case 0: return "All Weapons";
+        case 1: return "Rifles";
+        case 2: return "DMR / Snipers";
+        case 3: return "Machine Guns";
+        case 4: return "SMGs";
+        case 5: return "Pistols";
+        case 6: return "Shotguns";
+        case 7: return "Customized";
+        default: return "All Weapons";
+    }
+}
+
 static void refresh_ui_weapon_list(bool autoSelectCurrentTrooper) {
     strcpy(g_uiWeapons[0], "[ Global ]");
     g_uiWeaponCats[0] = WCAT_NONE;
     g_uiWeaponCount = 1;
-    add_ui_weapon_unique("Sniper Support", WCAT_DMR);
 
-    /* Add currently equipped weapons on the map first (so < / > cycles active map weapons immediately),
-     * followed by any user-customized weapons. All 1,222 built-in defaults are automatically loaded
-     * whenever their weapon is selected or fired! */
     char selWeaponName[128] = {0};
-    uint32_t selId = get_selected_human_id();
-    if (g_humanListPtr && g_offListHead >= 0) {
-        void* node = *(void* const*)((const uint8_t*)g_humanListPtr + g_offListHead);
-        int guard = 0;
-        while (node && guard++ < 512) {
-            void* h = *(void* const*)((const uint8_t*)node + g_offListOwner);
-            node = *(void* const*)((const uint8_t*)node + g_offListNext);
-            if (!h) continue;
-            Vec3 tmpO, tmpD;
-            const char* wName = NULL;
-            WeaponCat wCat = WCAT_NONE;
-            if (!compute_human_muzzle(h, &tmpO, &tmpD, &wName, &wCat)) continue;
-            add_ui_weapon_unique(wName, wCat);
-            if (selId && g_offEntityId >= 0 && *(const uint32_t*)((const uint8_t*)h + g_offEntityId) == selId) {
-                strncpy(selWeaponName, wName, 127);
-                selWeaponName[127] = '\0';
+
+    if (g_lastInGame) {
+        /* In-Mission Mode: ONLY scan weapons currently deployed on the map (in-hand + inventory) + Sniper Support */
+        add_ui_weapon_unique("Sniper Support", WCAT_DMR);
+        uint32_t selId = get_selected_human_id();
+        if (g_humanListPtr && g_offListHead >= 0) {
+            void* node = *(void* const*)((const uint8_t*)g_humanListPtr + g_offListHead);
+            int guard = 0;
+            while (node && guard++ < 512) {
+                void* h = *(void* const*)((const uint8_t*)node + g_offListOwner);
+                node = *(void* const*)((const uint8_t*)node + g_offListNext);
+                if (!h) continue;
+                Vec3 tmpO, tmpD;
+                const char* wName = NULL;
+                WeaponCat wCat = WCAT_NONE;
+                if (compute_human_muzzle(h, &tmpO, &tmpD, &wName, &wCat)) {
+                    add_ui_weapon_unique(wName, wCat);
+                    if (selId && g_offEntityId >= 0 && *(const uint32_t*)((const uint8_t*)h + g_offEntityId) == selId) {
+                        strncpy(selWeaponName, wName, 127);
+                        selWeaponName[127] = '\0';
+                    }
+                }
+                /* Scan primary (slot 0) and secondary (slot 1) weapon slots only so utilities,
+                 * eyewear/NVGs, and breaching tools are never picked up in the in-game list. */
+                if (g_offHumanInventory >= 0 && g_offInvEquipment >= 0) {
+                    void* const* eqpSlots = (void* const*)((const uint8_t*)h + g_offHumanInventory + g_offInvEquipment);
+                    for (int sl = 0; sl < 2; ++sl) {
+                        void* eqp = eqpSlots[sl];
+                        if (!eqp) continue;
+                        WeaponCat invCat = classify_firearm(eqp);
+                        if (invCat == WCAT_NONE) continue;
+                        const char* invName = get_firearm_name(eqp);
+                        if (invName && *invName) {
+                            add_ui_weapon_unique(invName, invCat);
+                        }
+                    }
+                }
             }
         }
-    }
-    for (int i = 0; i < g_weaponCfgCount; ++i) {
-        if (g_weaponCfgs[i].userModified) {
-            add_ui_weapon_unique(g_weaponCfgs[i].weaponName, WCAT_NONE);
+    } else {
+        /* Out-of-Game Menu Mode: browse ALL 1,222 built-in weapons & custom entries by category + faction */
+        int sniperIdx = find_weapon_cfg_idx("Sniper Support");
+        bool sniperCustom = (sniperIdx >= 0 && g_weaponCfgs[sniperIdx].userModified);
+        if (g_menuFactionFilter != 2 && menu_filter_matches(g_menuCatFilter, WCAT_DMR, sniperCustom)) {
+            add_ui_weapon_unique("Sniper Support", WCAT_DMR);
+        }
+        for (int i = 0; i < DEFAULT_WEAPON_PRESET_COUNT; ++i) {
+            const DefaultWeaponPreset* p = &kDefaultWeaponPresets[i];
+            if (g_menuFactionFilter == 1 && p->isEnemy) continue;
+            if (g_menuFactionFilter == 2 && !p->isEnemy) continue;
+            WeaponCat cat = classify_preset_cat(p);
+            int idx = find_weapon_cfg_idx(p->name);
+            bool isCustom = (idx >= 0 && g_weaponCfgs[idx].userModified);
+            if (menu_filter_matches(g_menuCatFilter, cat, isCustom)) {
+                add_ui_weapon_unique(p->name, cat);
+            }
+        }
+        /* Include any extra user-customized modded weapons not in kDefaultWeaponPresets */
+        for (int i = 0; i < g_weaponCfgCount; ++i) {
+            if (g_weaponCfgs[i].userModified &&
+                (g_menuCatFilter == 0 || g_menuCatFilter == 7) &&
+                g_menuFactionFilter == 0) {
+                add_ui_weapon_unique(g_weaponCfgs[i].weaponName, WCAT_NONE);
+            }
         }
     }
 
@@ -2375,6 +2487,8 @@ static void refresh_ui_weapon_list(bool autoSelectCurrentTrooper) {
         for (int i = 1; i < g_uiWeaponCount; ++i) {
             if (_stricmp(g_uiWeapons[i], selWeaponName) == 0) { targetIdx = i; break; }
         }
+    } else if (!g_lastInGame && g_uiWeaponCount > 1) {
+        targetIdx = 1;
     }
     load_edit_target(targetIdx);
 }
@@ -2490,7 +2604,7 @@ static void render_editor_window(void* dl) {
 
     Vec2 disp = get_display_size();
     const float winW = 430.0f;
-    const float winH = 618.0f;
+    const float winH = g_lastInGame ? 618.0f : 680.0f;
     if (!g_winPosInit) {
         g_winX = 60.0f;
         g_winY = (disp.y - winH) * 0.5f;
@@ -2612,6 +2726,62 @@ static void render_editor_window(void* dl) {
     float innerW = winW - pad * 2.0f;
     float cy = y + titleH + 10.0f;
 
+    /* Out-of-Game Menu Mode: Category filter bar for browsing all 1,222 weapons */
+    if (!g_lastInGame) {
+        float cPrevX = x + pad, cNextX = x + winW - pad - 24.0f;
+        draw_rect_filled(dl, cPrevX, cy, cPrevX + 24.0f, cy + 24.0f, rgba_u32(42, 54, 72, 255));
+        draw_rect(dl, cPrevX, cy, cPrevX + 24.0f, cy + 24.0f, rgba_u32(115, 135, 165, 255), 1.0f);
+        draw_text(dl, cPrevX + 8.0f, cy + 4.0f, rgba_u32(230, 240, 255, 255), "<");
+
+        draw_rect_filled(dl, cPrevX + 28.0f, cy, cNextX - 4.0f, cy + 24.0f, rgba_u32(24, 32, 46, 255));
+        draw_rect(dl, cPrevX + 28.0f, cy, cNextX - 4.0f, cy + 24.0f, rgba_u32(95, 115, 145, 255), 1.0f);
+        char catLbl[96];
+        int catWeaponTotal = (g_uiWeaponCount > 1) ? (g_uiWeaponCount - 1) : 0;
+        snprintf(catLbl, sizeof(catLbl), "Category: %s (%d)  [Shift+Click: +/-10]",
+                 menu_filter_label(g_menuCatFilter), catWeaponTotal);
+        draw_text(dl, cPrevX + 36.0f, cy + 4.0f, rgba_u32(170, 220, 255, 255), catLbl);
+
+        draw_rect_filled(dl, cNextX, cy, cNextX + 24.0f, cy + 24.0f, rgba_u32(42, 54, 72, 255));
+        draw_rect(dl, cNextX, cy, cNextX + 24.0f, cy + 24.0f, rgba_u32(115, 135, 165, 255), 1.0f);
+        draw_text(dl, cNextX + 8.0f, cy + 4.0f, rgba_u32(230, 240, 255, 255), ">");
+
+        if (lmbPressed) {
+            if (hit_rect(mx, my, cPrevX, cy, cPrevX + 24.0f, cy + 24.0f)) {
+                g_menuCatFilter = (g_menuCatFilter + 7) % 8;
+                refresh_ui_weapon_list(false);
+            } else if (hit_rect(mx, my, cNextX, cy, cNextX + 24.0f, cy + 24.0f)) {
+                g_menuCatFilter = (g_menuCatFilter + 1) % 8;
+                refresh_ui_weapon_list(false);
+            }
+        }
+        cy += 30.0f;
+
+        /* Sub-filter bar under Category: [ All ]  [ Friendly ]  [ Enemies ] */
+        static const char* const kFactionLabels[3] = { "All", "Friendly", "Enemies" };
+        float fGap = 8.0f;
+        float fBtnW = (innerW - fGap * 2.0f) / 3.0f;
+        for (int fi = 0; fi < 3; ++fi) {
+            float fx = x + pad + (float)fi * (fBtnW + fGap);
+            bool active = (g_menuFactionFilter == fi);
+            uint32_t bg = active
+                ? ((fi == 1) ? rgba_u32(42, 92, 138, 255) : ((fi == 2) ? rgba_u32(138, 48, 48, 255) : rgba_u32(68, 86, 118, 255)))
+                : rgba_u32(30, 35, 46, 235);
+            uint32_t bd = active ? rgba_u32(205, 225, 255, 255) : rgba_u32(85, 95, 115, 255);
+            uint32_t tc = active ? rgba_u32(255, 255, 255, 255) : rgba_u32(170, 180, 198, 255);
+            draw_rect_filled(dl, fx, cy, fx + fBtnW, cy + 22.0f, bg);
+            draw_rect(dl, fx, cy, fx + fBtnW, cy + 22.0f, bd, 1.0f);
+            float txOff = (fi == 0) ? 48.0f : ((fi == 1) ? 32.0f : 32.0f);
+            draw_text(dl, fx + txOff, cy + 3.0f, tc, kFactionLabels[fi]);
+            if (lmbPressed && hit_rect(mx, my, fx, cy, fx + fBtnW, cy + 22.0f)) {
+                if (g_menuFactionFilter != fi) {
+                    g_menuFactionFilter = fi;
+                    refresh_ui_weapon_list(false);
+                }
+            }
+        }
+        cy += 30.0f;
+    }
+
     /* Weapon selector bar: [<] Weapon Name [>]  +  [Use Global] */
     float btnPrevX = x + pad, btnNextX = x + pad + 240.0f;
     draw_rect_filled(dl, btnPrevX, cy, btnPrevX + 24.0f, cy + 24.0f, rgba_u32(48, 55, 68, 255));
@@ -2620,8 +2790,16 @@ static void render_editor_window(void* dl) {
 
     draw_rect_filled(dl, btnPrevX + 28.0f, cy, btnNextX - 4.0f, cy + 24.0f, rgba_u32(28, 32, 42, 255));
     draw_rect(dl, btnPrevX + 28.0f, cy, btnNextX - 4.0f, cy + 24.0f, rgba_u32(90, 100, 120, 255), 1.0f);
-    const char* wLabel = (g_uiSelectedIdx == 0) ? "[ Global ]" : g_uiWeapons[g_uiSelectedIdx];
-    draw_text(dl, btnPrevX + 34.0f, cy + 4.0f, rgba_u32(245, 225, 130, 255), wLabel);
+    char wLabelBuf[160];
+    if (g_uiSelectedIdx == 0) {
+        snprintf(wLabelBuf, sizeof(wLabelBuf), "[ Global ]");
+    } else if (!g_lastInGame) {
+        snprintf(wLabelBuf, sizeof(wLabelBuf), "%s (%d/%d)",
+                 g_uiWeapons[g_uiSelectedIdx], g_uiSelectedIdx, g_uiWeaponCount - 1);
+    } else {
+        snprintf(wLabelBuf, sizeof(wLabelBuf), "%s", g_uiWeapons[g_uiSelectedIdx]);
+    }
+    draw_text(dl, btnPrevX + 34.0f, cy + 4.0f, rgba_u32(245, 225, 130, 255), wLabelBuf);
 
     draw_rect_filled(dl, btnNextX, cy, btnNextX + 24.0f, cy + 24.0f, rgba_u32(48, 55, 68, 255));
     draw_rect(dl, btnNextX, cy, btnNextX + 24.0f, cy + 24.0f, rgba_u32(110, 120, 140, 255), 1.0f);
@@ -2634,10 +2812,13 @@ static void render_editor_window(void* dl) {
     draw_text(dl, clrX + 14.0f, cy + 4.0f, canClear ? rgba_u32(255, 220, 180, 255) : rgba_u32(130, 135, 145, 255), "Use Global");
 
     if (lmbPressed) {
+        int step = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) ? 10 : 1;
         if (hit_rect(mx, my, btnPrevX, cy, btnPrevX + 24.0f, cy + 24.0f) && g_uiWeaponCount > 1) {
-            load_edit_target((g_uiSelectedIdx + g_uiWeaponCount - 1) % g_uiWeaponCount);
+            int nextIdx = (g_uiSelectedIdx - (step % g_uiWeaponCount) + g_uiWeaponCount) % g_uiWeaponCount;
+            load_edit_target(nextIdx);
         } else if (hit_rect(mx, my, btnNextX, cy, btnNextX + 24.0f, cy + 24.0f) && g_uiWeaponCount > 1) {
-            load_edit_target((g_uiSelectedIdx + 1) % g_uiWeaponCount);
+            int nextIdx = (g_uiSelectedIdx + step) % g_uiWeaponCount;
+            load_edit_target(nextIdx);
         } else if (canClear && hit_rect(mx, my, clrX, cy, clrX + clrW, cy + 24.0f)) {
             remove_weapon_cfg(g_uiWeapons[g_uiSelectedIdx]);
             save_settings();
@@ -2899,6 +3080,12 @@ static void on_frame(const DK2ML_Event* ev, void* user) {
     void* worldDl = get_background_draw_list(fgDl);
 
     bool inGame = (ev && ev->gameClient && (g_stateRunning < 0 || ev->newState == (int)g_stateRunning));
+    if (inGame != g_lastInGame) {
+        g_lastInGame = inGame;
+        if (g_winOpen) {
+            refresh_ui_weapon_list(inGame);
+        }
+    }
     if (inGame) {
         if (g_winOpen) {
             /* Live barrel tracking only runs while the Editor Window is open for sample preview */
@@ -3008,6 +3195,8 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
     g_offHumanMoveFlags     = api->GetFieldOffset("Human_Server", "m_moveFlags");
     g_offHumanType          = api->GetFieldOffset("Human_Server", "m_humanType");
     g_offHumanAimDir        = api->GetFieldOffset("Human_Server", "m_aimDirection");
+    g_offHumanInventory     = api->GetFieldOffset("Human_Server", "m_inventory");
+    g_offInvEquipment       = api->GetFieldOffset("Inventory_Server", "m_equipment");
     g_offHumanEquipped      = api->GetFieldOffset("Human_Server", "m_pEquippedItem");
     g_offDirInterpCurrent   = api->GetFieldOffset("DirectionInterpolator", "current");
     g_offEqpTemplate        = api->GetFieldOffset("Equipment", "m_pTemplate");
