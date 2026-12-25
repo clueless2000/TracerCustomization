@@ -7,10 +7,11 @@ Fully customizable, ground-parallel 3D tracer units for **Door Kickers 2** (`v1.
 ## Features
 - **Exact 3D Muzzle Alignment:** Automatically tracks each weapon's `.khm` barrel muzzle bone (`Human_Client::GetFirearmMuzzlePoint`).
 - **1,222 Built-In Weapon Presets:** Ballistically calibrated defaults for vanilla and modded friendly/enemy weapons (142 LMGs & HMGs enabled by default; all other small arms opt-in).
-- **Movable In-Mission Editor Window:** Open via the Esc-menu **`TRACER`** button or customizable hotkey (default **`F8`**, rebindable directly in the Editor title bar or ModLoader options). Includes Global & per-weapon settings, 3D offset/angle, interval (every *N* shots), size, length, speed, RGB color picker, and live animated 3D preview.
-- **Sniper Support & Per-Weapon Distort Wave Control:** Independently toggle Tracer Customization's 3D tracer and Distort Wave / native trails on **any** weapon (including off-map Sniper Support).
-- **Wall Penetration Tracer Tracking *(Opt-In / Opt-Out)*:** Extends tracer flight distance through penetrated walls/cover when used with ballistics mods like FHB.
+- **Movable In-Mission Editor Window:** Open via the Esc-menu **`TRACER`** button or customizable hotkey (default **`F8`**, rebindable directly in the Editor title bar or ModLoader options). Includes Global & per-weapon settings, 3D offset/angle, interval (every *N* shots), size, length, speed, **Distort Wave Width**, RGB color picker, live animated 3D preview, and per-weapon built-in `Reset`.
+- **Sniper Support & Per-Weapon Distort Wave Control:** Independently toggle Tracer Customization's 3D tracer and Distort Wave / native trails on **any** weapon (including off-map Sniper Support, with distance-scaled sniper velocity and exact map `SniperPosition_Client` preview).
+- **Wall Penetration Tracer Tracking *(Opt-In / Opt-Out)*:** Extends TC's 3D tracer through penetrated walls/cover when used with ballistics mods like FHB, while cleanly clipping Distort Wave at the first wall.
 - **Ricochet 3D Tracers *(Opt-In / Opt-Out)*:** Renders a matching 3D glowing bounce tracer (inheriting the round's color and timed to impact) when a tracer round ricochets — works with FHB even when FHB's `ricochet_tracer=0`.
+- **Short-Range & Zoom-Out Visibility:** Guarantees minimum 2-frame CQB visibility and minimum screen-space pixel width so slim pistol/rifle presets remain crisp at any range or camera zoom.
 - **UI Layer Separation:** Renders world-space 3D tracers on ImGui's `BackgroundDrawList` (behind all ImGui UI windows) while keeping the Editor Window on `ForegroundDrawList`.
 - **Included `Scan_NBT_Tracers.bat`:** Auto-scans vanilla and modded friendly/enemy firearm XMLs (excluding launchers, handhelds, melee, tasers, etc.) and appends any missing `tracerTemplate` entries to NBT so NBT works with any weapon pack.
 
@@ -34,6 +35,7 @@ Fully customizable, ground-parallel 3D tracer units for **Door Kickers 2** (`v1.
 ## Compatibility Notes
 - **FBI HRT Ballistics (FHB):** Works with both `ricochet_tracer=0` and `ricochet_tracer=1` in `penetration.ini`. Keeping `ricochet_tracer=0` is recommended for cleanest performance (TC renders its own 3D ricochet tracers automatically); if `ricochet_tracer=1` is left on, TC's default filter suppresses FHB's native ricochet particle to prevent double-rendering.
 - **Other XML Tracer / Bullet Trail Mods:** Using other XML tracer/FX overhauls without NBT may show both native trails and TC's 3D tracers together. Run `Scan_NBT_Tracers.bat` or use the per-weapon **Distort Wave / Native Trail** checkbox to manage them.
+- **Texture Mods Overriding `distort_3octaves.tga` (e.g. Brizfects):** Mods that replace `textures/fx/distort_3octaves.tga` with a blank texture will hide Distort Wave's heat-shimmer effect; restore vanilla `distort_3octaves.tga` or adjust load order if using Distort Wave.
 - **Non-`dk2ml` Native Mods:** Fully compatible with other `dk2ml` plugins; external DLL/ASI mods that raw-patch `Firearm::Fire` outside `dk2ml` may conflict.
 
 ---
