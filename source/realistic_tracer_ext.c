@@ -128,7 +128,7 @@ static TracerConfig g_globalCfg = {
     .size = 0.28f,
     .length = 0.55f,
     .animSpeed = 1.08f,
-    .waveWidth = 1.00f,
+    .waveWidth = 0.85f,
     .offsetSideCm = 0.0f,
     .offsetFwdCm = 0.0f,
     .offsetUpCm = 0.0f,
@@ -250,6 +250,7 @@ static _Thread_local int   g_tlsRicochetCount = 0;
 typedef struct TracerStreak {
     bool     active;
     bool     isSniper;
+    bool     waveSynced;
     uint8_t  framesDrawn;
     Vec3     start;
     Vec3     dir;
@@ -266,7 +267,7 @@ static int g_tracerNext = 0;
 static CRITICAL_SECTION g_tracerLock;
 static bool g_lockInit = false;
 
-/* Per-frame main-thread cache of exact 3D .khm barrel muzzle positions (via Human_Client::GetFirearmMuzzlePoint) */
+/* Per-frame main-thread cache of exact 3D .khm barrel muzzle positions (only active while Editor Window is open) */
 typedef struct CachedMuzzle {
     uint32_t entityId;
     Vec3     muzzlePos;
@@ -274,15 +275,43 @@ typedef struct CachedMuzzle {
 static CachedMuzzle g_muzzleCache[256];
 static int g_muzzleCacheCount = 0;
 
+/* Learned per-weapon local barrel muzzle offset (Firearm::Fire origin -> exact 3D .khm muzzle).
+ * Measured ONCE per newly detected weapon and reused for zero per-frame tracking overhead in gameplay. */
+#define MAX_WEAPON_MUZZLE_CACHE 256
+typedef struct WeaponMuzzleOffset {
+    char  weaponName[64];
+    float fwdM;
+    float sideM;
+    float upM;
+} WeaponMuzzleOffset;
+static WeaponMuzzleOffset g_weaponMuzzleCache[MAX_WEAPON_MUZZLE_CACHE];
+static int g_weaponMuzzleCacheCount = 0;
+
+typedef struct PendingMuzzleMeasure {
+    volatile LONG active;
+    uint32_t      ownerId;
+    char          weaponName[64];
+    Vec3          origin;
+    Vec3          dir;
+} PendingMuzzleMeasure;
+static PendingMuzzleMeasure g_pendingMuzzleMeasure;
+
 /* Ring cache of recent Firearm::Fire shots for per-weapon Distort Wave / native trail filtering */
 #define MAX_RECENT_SHOTS 32
 typedef struct RecentShot {
     bool     active;
+    char     weaponName[64];
     Vec3     origin;
     Vec3     dir;
     uint64_t spawnMs;
     bool     allowNativeWave;
     float    waveWidth;
+    float    offsetSideCm;
+    float    offsetFwdCm;
+    float    offsetUpCm;
+    float    offsetAngleDeg;
+    int      tracerIdx;
+    uint64_t tracerSpawnMs;
 } RecentShot;
 static RecentShot g_recentShots[MAX_RECENT_SHOTS];
 static int g_recentShotNext = 0;
@@ -377,7 +406,7 @@ static TracerConfig make_default_cfg(void) {
     c.size = 0.28f;
     c.length = 0.55f;
     c.animSpeed = 1.08f;
-    c.waveWidth = 1.00f;
+    c.waveWidth = 0.85f;
     c.offsetSideCm = 0.0f;
     c.offsetFwdCm = 0.0f;
     c.offsetUpCm = 0.0f;
@@ -396,6 +425,7 @@ static TracerConfig make_sniper_support_default_cfg(void) {
     c.size       = 0.46f;
     c.length     = 0.88f;
     c.animSpeed  = 1.50f;
+    c.waveWidth  = 1.50f;
     c.colorR     = 255;
     c.colorG     = 235;
     c.colorB     = 140;
@@ -614,10 +644,23 @@ static bool is_western_weapon_name(const char* name) {
     return false;
 }
 
+static float default_wave_width_for_cat(WeaponCat cat, const char* weaponName) {
+    switch (cat) {
+        case WCAT_PISTOL:  return 0.55f;
+        case WCAT_SMG:     return 0.65f;
+        case WCAT_RIFLE:   return 0.85f;
+        case WCAT_SHOTGUN: return 0.90f;
+        case WCAT_DMR:     return 1.15f;
+        case WCAT_MG:      return is_heavy_mg_name(weaponName) ? 1.25f : 1.00f;
+        default:           return 0.85f;
+    }
+}
+
 /* Calibrated realistic enemy tracer preset (applied automatically to enemy weapons
  * that do not have a manual per-weapon override in the Editor Window). */
 static TracerConfig make_enemy_tuned_cfg(const char* weaponName, WeaponCat cat) {
     TracerConfig c = g_globalCfg;
+    c.waveWidth      = default_wave_width_for_cat(cat, weaponName);
     c.offsetSideCm   = 0.0f;
     c.offsetFwdCm    = 6.0f;   /* clean muzzle alignment */
     c.offsetUpCm     = -2.0f;  /* aligned with enemy firing height */
@@ -686,7 +729,12 @@ static bool resolve_weapon_effective(const char* weaponName, WeaponCat cat, bool
         *outCfg = make_sniper_support_default_cfg();
         return outCfg->enabled;
     }
-    *outCfg = isEnemy ? make_enemy_tuned_cfg(weaponName, cat) : g_globalCfg;
+    if (isEnemy) {
+        *outCfg = make_enemy_tuned_cfg(weaponName, cat);
+    } else {
+        *outCfg = g_globalCfg;
+        outCfg->waveWidth = default_wave_width_for_cat(cat, weaponName);
+    }
     return is_category_enabled(cat);
 }
 
@@ -720,6 +768,7 @@ static bool find_builtin_weapon_default(const char* weaponName, TracerConfig* ou
             c.size           = (float)p->sizePct / 100.0f;
             c.length         = (float)p->lengthPct / 100.0f;
             c.animSpeed      = (float)p->animSpeedPct / 100.0f;
+            c.waveWidth      = (float)p->waveWidthPct / 100.0f;
             c.offsetSideCm   = 0.0f;
             c.offsetFwdCm    = 0.0f;
             c.offsetUpCm     = 0.0f;
@@ -745,6 +794,7 @@ static void load_builtin_default_weapons(void) {
         c.size           = (float)p->sizePct / 100.0f;
         c.length         = (float)p->lengthPct / 100.0f;
         c.animSpeed      = (float)p->animSpeedPct / 100.0f;
+        c.waveWidth      = (float)p->waveWidthPct / 100.0f;
         c.offsetSideCm   = 0.0f;
         c.offsetFwdCm    = 0.0f;
         c.offsetUpCm     = 0.0f;
@@ -966,7 +1016,7 @@ static int hook_firearm_reload_pre(DK2ML_Regs* regs, void* user) {
 }
 
 static float trace_impact_distance(const Vec3* origin, const Vec3* dir, float fallbackDist) {
-    float maxDist = (fallbackDist > 1.0f && fallbackDist < 80.0f) ? fallbackDist : 45.0f;
+    float maxDist = (fallbackDist > 0.25f && fallbackDist <= 400.0f) ? fallbackDist : 45.0f;
     void* gs = g_ppGameServer ? *g_ppGameServer : NULL;
     if (!gs || g_offGameCommonColWorld < 0 || !g_fnRaycastClosest) return maxDist;
     void* colWorld = *(void* const*)((const uint8_t*)gs + g_offGameCommonColWorld);
@@ -1037,6 +1087,86 @@ static bool lookup_cached_muzzle(uint32_t entityId, Vec3* outPos) {
     return found;
 }
 
+static bool lookup_weapon_muzzle_offset(const char* weaponName, float* outFwdM, float* outSideM, float* outUpM) {
+    if (!weaponName || !*weaponName) return false;
+    bool found = false;
+    if (g_lockInit) EnterCriticalSection(&g_tracerLock);
+    for (int i = 0; i < g_weaponMuzzleCacheCount; ++i) {
+        if (_stricmp(g_weaponMuzzleCache[i].weaponName, weaponName) == 0) {
+            if (outFwdM)  *outFwdM  = g_weaponMuzzleCache[i].fwdM;
+            if (outSideM) *outSideM = g_weaponMuzzleCache[i].sideM;
+            if (outUpM)   *outUpM   = g_weaponMuzzleCache[i].upM;
+            found = true;
+            break;
+        }
+    }
+    if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
+    return found;
+}
+
+static void record_weapon_muzzle_offset_locked(const char* weaponName, const Vec3* origin,
+                                               const Vec3* unitDir, const Vec3* exactMuzzle) {
+    if (!weaponName || !*weaponName || !origin || !unitDir || !exactMuzzle) return;
+    for (int i = 0; i < g_weaponMuzzleCacheCount; ++i) {
+        if (_stricmp(g_weaponMuzzleCache[i].weaponName, weaponName) == 0) return;
+    }
+    if (g_weaponMuzzleCacheCount >= MAX_WEAPON_MUZZLE_CACHE) return;
+
+    Vec3 d = { exactMuzzle->x - origin->x, exactMuzzle->y - origin->y, exactMuzzle->z - origin->z };
+    float dSq = d.x * d.x + d.y * d.y + d.z * d.z;
+    if (!isfinite(dSq) || dSq > 4.0f) return; /* sanity guard: muzzle within 2.0m of fire origin */
+
+    float hLen = hypotf(unitDir->x, unitDir->z);
+    Vec3 hFwd = (hLen > 0.001f) ? (Vec3){ unitDir->x / hLen, 0.0f, unitDir->z / hLen } : (Vec3){ 1.0f, 0.0f, 0.0f };
+    Vec3 hRight = { -hFwd.z, 0.0f, hFwd.x };
+
+    WeaponMuzzleOffset* e = &g_weaponMuzzleCache[g_weaponMuzzleCacheCount++];
+    strncpy(e->weaponName, weaponName, sizeof(e->weaponName) - 1);
+    e->weaponName[sizeof(e->weaponName) - 1] = '\0';
+    e->fwdM  = clamp_f(d.x * hFwd.x + d.z * hFwd.z, -1.5f, 1.5f);
+    e->sideM = clamp_f(d.x * hRight.x + d.z * hRight.z, -1.0f, 1.0f);
+    e->upM   = clamp_f(d.y, -1.0f, 1.0f);
+
+    if (g_pendingMuzzleMeasure.active && _stricmp(g_pendingMuzzleMeasure.weaponName, weaponName) == 0) {
+        g_pendingMuzzleMeasure.active = 0;
+    }
+}
+
+static void measure_pending_weapon_muzzle_once(void) {
+    if (!g_pendingMuzzleMeasure.active) return;
+    if (!g_clientHumanListPtr || !g_fnGetMuzzlePoint ||
+        g_offClientListHead < 0 || g_offClientListNext < 0 || g_offClientListOwner < 0 || g_offEntityId < 0) {
+        g_pendingMuzzleMeasure.active = 0;
+        return;
+    }
+
+    PendingMuzzleMeasure req;
+    if (g_lockInit) EnterCriticalSection(&g_tracerLock);
+    req = g_pendingMuzzleMeasure;
+    g_pendingMuzzleMeasure.active = 0;
+    if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
+    if (!req.active || !req.ownerId || !req.weaponName[0]) return;
+
+    void* node = *(void* const*)((const uint8_t*)g_clientHumanListPtr + g_offClientListHead);
+    int guard = 0;
+    while (node && guard++ < 512) {
+        void* hc = *(void* const*)((const uint8_t*)node + g_offClientListOwner);
+        node = *(void* const*)((const uint8_t*)node + g_offClientListNext);
+        if (!hc) continue;
+        uint32_t eid = *(const uint32_t*)((const uint8_t*)hc + g_offEntityId);
+        if (eid != req.ownerId) continue;
+        Vec3 mp = { 0.0f, 0.0f, 0.0f };
+        g_fnGetMuzzlePoint(hc, &mp);
+        if (isfinite(mp.x) && isfinite(mp.y) && isfinite(mp.z) &&
+            (fabsf(mp.x) >= 0.001f || fabsf(mp.y) >= 0.001f || fabsf(mp.z) >= 0.001f)) {
+            if (g_lockInit) EnterCriticalSection(&g_tracerLock);
+            record_weapon_muzzle_offset_locked(req.weaponName, &req.origin, &req.dir, &mp);
+            if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
+        }
+        break;
+    }
+}
+
 static int hook_firearm_fire_pre(DK2ML_Regs* regs, void* user) {
     (void)user;
     g_tlsFireActive    = false;
@@ -1062,15 +1192,29 @@ static int hook_firearm_fire_pre(DK2ML_Regs* regs, void* user) {
     /* Always record the fired weapon's per-weapon Distort Wave / native trail preference
      * so SetTracersTransform can allow or suppress Distort Wave per weapon independently of TC 3D tracers. */
     uint64_t shotNowMs = GetTickCount64();
+    int recentShotIdx = -1;
     if (g_lockInit) EnterCriticalSection(&g_tracerLock);
-    RecentShot* rs = &g_recentShots[g_recentShotNext];
+    recentShotIdx = g_recentShotNext;
+    RecentShot* rs = &g_recentShots[recentShotIdx];
     g_recentShotNext = (g_recentShotNext + 1) % MAX_RECENT_SHOTS;
     rs->active          = true;
+    if (wName && *wName) {
+        strncpy(rs->weaponName, wName, sizeof(rs->weaponName) - 1);
+        rs->weaponName[sizeof(rs->weaponName) - 1] = '\0';
+    } else {
+        rs->weaponName[0] = '\0';
+    }
     rs->origin          = *origin;
     rs->dir             = unitDir;
     rs->spawnMs         = shotNowMs;
     rs->allowNativeWave = cfg.nativeWave;
     rs->waveWidth       = cfg.waveWidth;
+    rs->offsetSideCm    = cfg.offsetSideCm;
+    rs->offsetFwdCm     = cfg.offsetFwdCm;
+    rs->offsetUpCm      = cfg.offsetUpCm;
+    rs->offsetAngleDeg  = cfg.offsetAngleDeg;
+    rs->tracerIdx       = -1;
+    rs->tracerSpawnMs   = 0ull;
     if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
 
     if (!g_optEnabled || !activeForWeapon) return DK2ML_CALL_ORIGINAL;
@@ -1101,10 +1245,31 @@ static int hook_firearm_fire_pre(DK2ML_Regs* regs, void* user) {
     }
 
     Vec3 baseOrigin = *origin;
-    if (ownerId) {
+    if (g_winOpen && ownerId) {
         Vec3 exactMuzzle;
         if (lookup_cached_muzzle(ownerId, &exactMuzzle)) {
             baseOrigin = exactMuzzle;
+        }
+    } else {
+        float fwdM = 0.0f, sideM = 0.0f, upM = 0.0f;
+        if (lookup_weapon_muzzle_offset(wName, &fwdM, &sideM, &upM)) {
+            float hLen = hypotf(unitDir.x, unitDir.z);
+            Vec3 hFwd = (hLen > 0.001f) ? (Vec3){ unitDir.x / hLen, 0.0f, unitDir.z / hLen } : (Vec3){ 1.0f, 0.0f, 0.0f };
+            Vec3 hRight = { -hFwd.z, 0.0f, hFwd.x };
+            baseOrigin.x += hFwd.x * fwdM + hRight.x * sideM;
+            baseOrigin.y += upM;
+            baseOrigin.z += hFwd.z * fwdM + hRight.z * sideM;
+        } else if (ownerId && wName && *wName && !g_pendingMuzzleMeasure.active) {
+            if (g_lockInit) EnterCriticalSection(&g_tracerLock);
+            if (!g_pendingMuzzleMeasure.active) {
+                g_pendingMuzzleMeasure.ownerId = ownerId;
+                strncpy(g_pendingMuzzleMeasure.weaponName, wName, sizeof(g_pendingMuzzleMeasure.weaponName) - 1);
+                g_pendingMuzzleMeasure.weaponName[sizeof(g_pendingMuzzleMeasure.weaponName) - 1] = '\0';
+                g_pendingMuzzleMeasure.origin = *origin;
+                g_pendingMuzzleMeasure.dir    = unitDir;
+                g_pendingMuzzleMeasure.active = 1;
+            }
+            if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
         }
     }
 
@@ -1119,9 +1284,10 @@ static int hook_firearm_fire_pre(DK2ML_Regs* regs, void* user) {
     g_tracerNext = (g_tracerNext + 1) % MAX_ACTIVE_TRACERS;
     tr->active      = true;
     tr->isSniper    = is_sniper_support_weapon_name(wName);
+    tr->waveSynced  = false;
     tr->framesDrawn = 0;
     tr->start       = startW;
-    tr->dir       = dirW;
+    tr->dir         = dirW;
     tr->totalDist = travelDist;
     tr->size      = cfg.size;
     tr->length    = cfg.length;
@@ -1130,6 +1296,11 @@ static int hook_firearm_fire_pre(DK2ML_Regs* regs, void* user) {
     tr->g         = cfg.colorG;
     tr->b         = cfg.colorB;
     tr->spawnMs   = shotNowMs;
+    if (recentShotIdx >= 0 && recentShotIdx < MAX_RECENT_SHOTS &&
+        g_recentShots[recentShotIdx].spawnMs == shotNowMs) {
+        g_recentShots[recentShotIdx].tracerIdx     = spawnedIdx;
+        g_recentShots[recentShotIdx].tracerSpawnMs = shotNowMs;
+    }
     if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
 
     g_tlsFireActive    = true;
@@ -1242,105 +1413,195 @@ static int hook_set_tracers_transform_pre(DK2ML_Regs* regs, void* user) {
     bool matchedRecentShot = false;
     bool allowNativeWave = isSniperTmpl ? true : g_globalCfg.nativeWave;
     float waveWidth = g_globalCfg.waveWidth;
+    Vec3 finalStart = *start;
+    Vec3 finalDir   = { 1.0f, 0.0f, 0.0f };
+    bool hasOffset  = false;
+    int  syncedTracerIdx = -1;
+    uint64_t syncedTracerMs = 0ull;
 
     if (validDist) {
         Vec3 uDir = { disp->x / actualDist, disp->y / actualDist, disp->z / actualDist };
+        finalDir = uDir;
         uint64_t nowMs = GetTickCount64();
 
+        TracerConfig offsetCfg;
+        memset(&offsetCfg, 0, sizeof(offsetCfg));
+        int matchedShotTracerIdx = -1;
+        uint64_t matchedShotTracerMs = 0ull;
+
         if (g_lockInit) EnterCriticalSection(&g_tracerLock);
-        /* 1. Match recent Firearm::Fire shot to get exact per-weapon Distort Wave opt-in/out & width */
+        /* 1. Match recent Firearm::Fire shot to get exact per-weapon Distort Wave opt-in/out, width, offsets, and tracer */
         uint64_t bestShotAge = 201ull;
+        bool bestShotUnsynced = false;
+        int matchedShotIdx = -1;
         for (int i = 0; i < MAX_RECENT_SHOTS; ++i) {
             RecentShot* rs = &g_recentShots[i];
             if (!rs->active || nowMs < rs->spawnMs) continue;
             uint64_t age = nowMs - rs->spawnMs;
             if (age > 200ull) continue;
             float dot = rs->dir.x * uDir.x + rs->dir.y * uDir.y + rs->dir.z * uDir.z;
-            if (dot < 0.96f) continue;
+            if (dot < 0.85f) continue;
             float dx = rs->origin.x - start->x;
             float dy = rs->origin.y - start->y;
             float dz = rs->origin.z - start->z;
             if (dx * dx + dy * dy + dz * dz > 6.25f) continue;
-            if (age < bestShotAge) {
-                bestShotAge = age;
-                matchedRecentShot = true;
-                allowNativeWave = rs->allowNativeWave;
-                waveWidth = rs->waveWidth;
+
+            bool unsynced = (rs->tracerIdx >= 0 && rs->tracerIdx < MAX_ACTIVE_TRACERS &&
+                             g_tracers[rs->tracerIdx].active &&
+                             g_tracers[rs->tracerIdx].spawnMs == rs->tracerSpawnMs &&
+                             !g_tracers[rs->tracerIdx].waveSynced);
+            if (!matchedRecentShot ||
+                (unsynced && !bestShotUnsynced) ||
+                (unsynced == bestShotUnsynced && age < bestShotAge)) {
+                bestShotAge          = age;
+                bestShotUnsynced     = unsynced;
+                matchedRecentShot    = true;
+                matchedShotIdx       = i;
+                allowNativeWave      = rs->allowNativeWave;
+                waveWidth            = rs->waveWidth;
+                offsetCfg.offsetSideCm   = rs->offsetSideCm;
+                offsetCfg.offsetFwdCm    = rs->offsetFwdCm;
+                offsetCfg.offsetUpCm     = rs->offsetUpCm;
+                offsetCfg.offsetAngleDeg = rs->offsetAngleDeg;
+                matchedShotTracerIdx = rs->tracerIdx;
+                matchedShotTracerMs  = rs->tracerSpawnMs;
             }
         }
-
-        /* 2. Match active TC 3D tracer for #2-B post-penetration distance sync */
-        if (g_optEnabled) {
-            int bestIdx = -1;
-            uint64_t bestAge = 201ull;
-            for (int i = 0; i < MAX_ACTIVE_TRACERS; ++i) {
-                TracerStreak* tr = &g_tracers[i];
-                if (!tr->active) continue;
-                if (nowMs < tr->spawnMs) continue;
-                uint64_t age = nowMs - tr->spawnMs;
-                if (age > 200ull) continue;
-
-                float dot = tr->dir.x * uDir.x + tr->dir.y * uDir.y + tr->dir.z * uDir.z;
-                if (dot < 0.96f) continue;
-
-                float dx = tr->start.x - start->x;
-                float dy = tr->start.y - start->y;
-                float dz = tr->start.z - start->z;
-                float distSq = dx * dx + dy * dy + dz * dz;
-                if (distSq > 6.25f) continue; /* within 2.5m (allows 3D muzzle offsets) */
-
-                if (age < bestAge) {
-                    bestAge = age;
-                    bestIdx = i;
-                }
-            }
-            if (bestIdx >= 0) {
-                if (g_optWallPenTrack) {
-                    g_tracers[bestIdx].totalDist = actualDist;
-                }
-                matchedExisting = true;
-            }
+        /* Auto-learn local 3D muzzle offset ONCE per newly detected weapon directly from SetTracersTransform */
+        if (matchedShotIdx >= 0 && g_recentShots[matchedShotIdx].weaponName[0]) {
+            record_weapon_muzzle_offset_locked(g_recentShots[matchedShotIdx].weaponName,
+                                               &g_recentShots[matchedShotIdx].origin,
+                                               &g_recentShots[matchedShotIdx].dir,
+                                               start);
         }
 
-        /* 3. Off-map Sniper Support shot (uses Tracer_Sniper without an on-map Firearm::Fire match):
-         * resolve "Sniper Support" config for both Distort Wave opt-in/out and TC 3D tracer! */
-        if (!matchedRecentShot && isSniperTmpl) {
+        /* 2. Off-map Sniper Support config resolution before unified trajectory computation */
+        TracerConfig sniperCfg;
+        bool isOffMapSniper = (!matchedRecentShot && isSniperTmpl);
+        if (isOffMapSniper) {
             g_hasLastSniper   = true;
             g_lastSniperStart = *start;
             g_lastSniperDir   = uDir;
             g_lastSniperDist  = actualDist;
 
-            TracerConfig sCfg = make_sniper_support_default_cfg();
+            sniperCfg = make_sniper_support_default_cfg();
             if (g_winOpen && g_uiSelectedIdx > 0 && _stricmp(g_uiWeapons[g_uiSelectedIdx], "Sniper Support") == 0) {
-                sCfg = g_editCfg;
+                sniperCfg = g_editCfg;
             } else {
                 int sIdx = find_weapon_cfg_idx("Sniper Support");
                 if (sIdx >= 0) {
-                    sCfg = g_weaponCfgs[sIdx].cfg;
+                    sniperCfg = g_weaponCfgs[sIdx].cfg;
                 }
             }
-            allowNativeWave = sCfg.nativeWave;
-            waveWidth = sCfg.waveWidth;
+            allowNativeWave          = sniperCfg.nativeWave;
+            waveWidth                = sniperCfg.waveWidth;
+            offsetCfg.offsetSideCm   = sniperCfg.offsetSideCm;
+            offsetCfg.offsetFwdCm    = sniperCfg.offsetFwdCm;
+            offsetCfg.offsetUpCm     = sniperCfg.offsetUpCm;
+            offsetCfg.offsetAngleDeg = sniperCfg.offsetAngleDeg;
+        }
 
-            if (g_optEnabled && !matchedExisting && g_optSniperSupportTracer && sCfg.enabled) {
-                Vec3 startW, dirW;
-                apply_tracer_offsets(start, &uDir, &sCfg, &startW, &dirW);
-                TracerStreak* tr = &g_tracers[g_tracerNext];
-                g_tracerNext = (g_tracerNext + 1) % MAX_ACTIVE_TRACERS;
-                tr->active      = true;
-                tr->isSniper    = true;
-                tr->framesDrawn = 0;
-                tr->start       = startW;
-                tr->dir       = dirW;
-                tr->totalDist = actualDist;
-                tr->size      = sCfg.size;
-                tr->length    = sCfg.length;
-                tr->animSpeed = sCfg.animSpeed;
-                tr->r         = sCfg.colorR;
-                tr->g         = sCfg.colorG;
-                tr->b         = sCfg.colorB;
-                tr->spawnMs   = nowMs;
+        /* Compute unified world-space trajectory (exact bullet spread + optional user 3D offset)
+         * shared by BOTH the TC 3D tracer and the Distort Wave particle system. */
+        hasOffset = (fabsf(offsetCfg.offsetSideCm) > 0.01f ||
+                     fabsf(offsetCfg.offsetFwdCm)  > 0.01f ||
+                     fabsf(offsetCfg.offsetUpCm)   > 0.01f ||
+                     fabsf(offsetCfg.offsetAngleDeg) > 0.01f);
+        if (hasOffset) {
+            apply_tracer_offsets(start, &uDir, &offsetCfg, &finalStart, &finalDir);
+        } else {
+            finalStart = *start;
+            finalDir   = uDir;
+        }
+
+        /* 3. Match active TC 3D tracer and lock its exact start/dir/distance to the unified trajectory */
+        if (g_optEnabled) {
+            int bestIdx = -1;
+            if (matchedShotTracerIdx >= 0 && matchedShotTracerIdx < MAX_ACTIVE_TRACERS &&
+                g_tracers[matchedShotTracerIdx].active &&
+                g_tracers[matchedShotTracerIdx].spawnMs == matchedShotTracerMs &&
+                !g_tracers[matchedShotTracerIdx].waveSynced) {
+                bestIdx = matchedShotTracerIdx;
+            } else {
+                uint64_t bestAge = 201ull;
+                bool bestUnsynced = false;
+                for (int i = 0; i < MAX_ACTIVE_TRACERS; ++i) {
+                    TracerStreak* tr = &g_tracers[i];
+                    if (!tr->active) continue;
+                    if (nowMs < tr->spawnMs) continue;
+                    uint64_t age = nowMs - tr->spawnMs;
+                    if (age > 200ull) continue;
+
+                    float dot = tr->dir.x * finalDir.x + tr->dir.y * finalDir.y + tr->dir.z * finalDir.z;
+                    if (dot < 0.85f) continue;
+
+                    float dx = tr->start.x - finalStart.x;
+                    float dy = tr->start.y - finalStart.y;
+                    float dz = tr->start.z - finalStart.z;
+                    float distSq = dx * dx + dy * dy + dz * dz;
+                    if (distSq > 6.25f) continue; /* within 2.5m (allows 3D muzzle offsets) */
+
+                    bool unsynced = !tr->waveSynced;
+                    if (bestIdx < 0 ||
+                        (unsynced && !bestUnsynced) ||
+                        (unsynced == bestUnsynced && age < bestAge)) {
+                        bestAge      = age;
+                        bestUnsynced = unsynced;
+                        bestIdx      = i;
+                    }
+                }
             }
+            if (bestIdx >= 0) {
+                g_tracers[bestIdx].start      = finalStart;
+                g_tracers[bestIdx].dir        = finalDir;
+                g_tracers[bestIdx].waveSynced = true;
+                if (g_optWallPenTrack) {
+                    g_tracers[bestIdx].totalDist = actualDist;
+                }
+                syncedTracerIdx = bestIdx;
+                syncedTracerMs  = g_tracers[bestIdx].spawnMs;
+                matchedExisting = true;
+            }
+        }
+
+        /* 4. Spawn Off-map Sniper Support TC 3D tracer on the exact same unified trajectory */
+        if (isOffMapSniper && g_optEnabled && !matchedExisting && g_optSniperSupportTracer && sniperCfg.enabled) {
+            TracerStreak* tr = &g_tracers[g_tracerNext];
+            g_tracerNext = (g_tracerNext + 1) % MAX_ACTIVE_TRACERS;
+            tr->active      = true;
+            tr->isSniper    = true;
+            tr->waveSynced  = true;
+            tr->framesDrawn = 0;
+            tr->start       = finalStart;
+            tr->dir         = finalDir;
+            tr->totalDist   = actualDist;
+            tr->size        = sniperCfg.size;
+            tr->length      = sniperCfg.length;
+            tr->animSpeed   = sniperCfg.animSpeed;
+            tr->r           = sniperCfg.colorR;
+            tr->g           = sniperCfg.colorG;
+            tr->b           = sniperCfg.colorB;
+            tr->spawnMs     = nowMs;
+        }
+        if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
+    }
+
+    /* Compute first-wall clip distance outside the lock along the unified trajectory */
+    float firstWallDist = actualDist;
+    bool clippedByWall = false;
+    if (validDist && (allowNativeWave || (!g_optWallPenTrack && syncedTracerIdx >= 0))) {
+        firstWallDist = trace_impact_distance(&finalStart, &finalDir, actualDist);
+        if (firstWallDist > 0.25f && firstWallDist < actualDist - 0.15f) {
+            clippedByWall = true;
+        } else {
+            firstWallDist = actualDist;
+        }
+    }
+
+    if (!g_optWallPenTrack && syncedTracerIdx >= 0) {
+        if (g_lockInit) EnterCriticalSection(&g_tracerLock);
+        if (g_tracers[syncedTracerIdx].active && g_tracers[syncedTracerIdx].spawnMs == syncedTracerMs) {
+            g_tracers[syncedTracerIdx].totalDist = firstWallDist;
         }
         if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
     }
@@ -1348,26 +1609,26 @@ static int hook_set_tracers_transform_pre(DK2ML_Regs* regs, void* user) {
     /* Per-weapon Distort Wave / NBT coexistence filter:
      * ParticleSystem::SetTracersTransform is ONLY called for bullet tracers.
      * - If nativeWave=OFF: suppress native/Distort Wave trail completely.
-     * - If nativeWave=ON and bullet penetrated a wall: clip Distort Wave cleanly at the first wall
-     *   while TC's 3D tracer unit continues through the wall! */
+     * - If nativeWave=ON: lock Distort Wave onto the exact unified (finalStart, finalDir) trajectory,
+     *   and if the bullet penetrated a wall, clip Distort Wave cleanly at the first wall
+     *   while TC's 3D tracer continues through the wall! */
     if (g_optKeepSniperWaveOnly && !allowNativeWave) {
         static const Vec3 kHiddenStart = { 0.0f, -9999.0f, 0.0f };
         static const Vec3 kZeroDisp    = { 0.0f, 0.0f, 0.0f };
         DK2ML_SetArg(regs, 1, (uint64_t)(uintptr_t)&kHiddenStart);
         DK2ML_SetArg(regs, 2, (uint64_t)(uintptr_t)&kZeroDisp);
-    } else if (allowNativeWave && validDist) {
-        Vec3 uDirClip = { disp->x / actualDist, disp->y / actualDist, disp->z / actualDist };
-        float firstWallDist = trace_impact_distance(start, &uDirClip, actualDist);
-        if (firstWallDist > 0.25f && firstWallDist < actualDist - 0.15f) {
-            static Vec3 s_clampedDisps[16];
-            static int  s_clampedIdx = 0;
-            int ci = s_clampedIdx;
-            s_clampedIdx = (s_clampedIdx + 1) & 15;
-            s_clampedDisps[ci].x = uDirClip.x * firstWallDist;
-            s_clampedDisps[ci].y = uDirClip.y * firstWallDist;
-            s_clampedDisps[ci].z = uDirClip.z * firstWallDist;
-            DK2ML_SetArg(regs, 2, (uint64_t)(uintptr_t)&s_clampedDisps[ci]);
-        }
+    } else if (allowNativeWave && validDist && (hasOffset || clippedByWall)) {
+        static Vec3 s_waveStarts[16];
+        static Vec3 s_waveDisps[16];
+        static volatile LONG s_waveIdx = 0;
+        int ci = (int)(InterlockedIncrement(&s_waveIdx) & 15);
+        float waveDist = clippedByWall ? firstWallDist : actualDist;
+        s_waveStarts[ci]  = finalStart;
+        s_waveDisps[ci].x = finalDir.x * waveDist;
+        s_waveDisps[ci].y = finalDir.y * waveDist;
+        s_waveDisps[ci].z = finalDir.z * waveDist;
+        DK2ML_SetArg(regs, 1, (uint64_t)(uintptr_t)&s_waveStarts[ci]);
+        DK2ML_SetArg(regs, 2, (uint64_t)(uintptr_t)&s_waveDisps[ci]);
     }
 
     /* Save per-weapon waveWidth for post-hook scaling */
@@ -1508,6 +1769,7 @@ static void hook_raycast_post(DK2ML_Regs* regs, void* user) {
                 g_tracerNext = (g_tracerNext + 1) % MAX_ACTIVE_TRACERS;
                 rt->active      = true;
                 rt->isSniper    = false;
+                rt->waveSynced  = true;
                 rt->framesDrawn = 0;
                 rt->start       = rOrig;
                 rt->dir       = unitRDir;
@@ -2582,6 +2844,7 @@ static void render_editor_window(void* dl) {
                     remove_weapon_cfg(wn);
                     g_editCfg = g_globalCfg;
                     g_editCfg.enabled = is_category_enabled(g_uiWeaponCats[g_uiSelectedIdx]);
+                    g_editCfg.waveWidth = default_wave_width_for_cat(g_uiWeaponCats[g_uiSelectedIdx], wn);
                     g_editIsCustom = false;
                     save_settings();
                     snprintf(g_statusMsg, sizeof(g_statusMsg), "Reset %s to Global default", wn);
@@ -2637,7 +2900,13 @@ static void on_frame(const DK2ML_Event* ev, void* user) {
 
     bool inGame = (ev && ev->gameClient && (g_stateRunning < 0 || ev->newState == (int)g_stateRunning));
     if (inGame) {
-        refresh_client_muzzle_cache();
+        if (g_winOpen) {
+            /* Live barrel tracking only runs while the Editor Window is open for sample preview */
+            refresh_client_muzzle_cache();
+        } else if (g_pendingMuzzleMeasure.active) {
+            /* One-shot fallback measurement for a newly detected weapon without SetTracersTransform */
+            measure_pending_weapon_muzzle_once();
+        }
     }
     if (g_optEnabled && inGame) {
         render_active_tracers(worldDl, ev->gameClient);
@@ -2663,6 +2932,7 @@ static void on_map_loaded(const DK2ML_Event* ev, void* user) {
     memset(g_psTmplCache, 0, sizeof(g_psTmplCache));
     g_psTmplNext = 0;
     memset(g_recentShots, 0, sizeof(g_recentShots));
+    g_pendingMuzzleMeasure.active = 0;
     g_recentShotNext = 0;
     g_hasLastSniper  = false;
     if (g_lockInit) LeaveCriticalSection(&g_tracerLock);

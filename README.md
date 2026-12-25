@@ -5,8 +5,9 @@ Fully customizable, ground-parallel 3D tracer units for **Door Kickers 2** (`v1.
 ---
 
 ## Features
-- **Exact 3D Muzzle Alignment:** Automatically tracks each weapon's `.khm` barrel muzzle bone (`Human_Client::GetFirearmMuzzlePoint`).
-- **1,222 Built-In Weapon Presets:** Ballistically calibrated defaults for vanilla and modded friendly/enemy weapons (142 LMGs & HMGs enabled by default; all other small arms opt-in).
+- **Zero-Overhead Exact 3D Muzzle Alignment:** Auto-learns each newly detected weapon's local 3D `.khm` barrel muzzle offset once and reuses it with zero per-frame tracking overhead during gameplay (live barrel tracking runs only while the Editor Window is open for preview).
+- **Unified Tracer & Distort Wave Trajectory:** Locks both TC's 3D tracer and Distort Wave onto the exact same bullet spread trajectory and 3D offset, while still cleanly clipping Distort Wave at the first wall on penetration.
+- **1,222 Built-In Weapon Presets:** Ballistically calibrated defaults (including per-caliber & suppressed **Distort Wave Width**) for vanilla and modded friendly/enemy weapons (142 LMGs & HMGs enabled by default; all other small arms opt-in).
 - **Movable In-Mission Editor Window:** Open via the Esc-menu **`TRACER`** button or customizable hotkey (default **`F8`**, rebindable directly in the Editor title bar or ModLoader options). Includes Global & per-weapon settings, 3D offset/angle, interval (every *N* shots), size, length, speed, **Distort Wave Width**, RGB color picker, live animated 3D preview, and per-weapon built-in `Reset`.
 - **Sniper Support & Per-Weapon Distort Wave Control:** Independently toggle Tracer Customization's 3D tracer and Distort Wave / native trails on **any** weapon (including off-map Sniper Support, with distance-scaled sniper velocity and exact map `SniperPosition_Client` preview).
 - **Wall Penetration Tracer Tracking *(Opt-In / Opt-Out)*:** Extends TC's 3D tracer through penetrated walls/cover when used with ballistics mods like FHB, while cleanly clipping Distort Wave at the first wall.
