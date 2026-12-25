@@ -1,0 +1,11 @@
+<Mod
+	title="Tracer Customization"
+	description="Fully customizable ground-parallel 3D tracer units for Door Kickers 2 with No Bullet Trails (NBT) and Distort Wave Bullet Tracer Sniper Support compatibility. Includes 1,222 ballistically calibrated built-in per-weapon defaults, Sniper Support 3D tracer support, movable in-mission Editor Window (Esc TRACER button / customizable hotkey), live animated 3D preview, and RGB color picker. Requires dk2ml 2.0.2+."
+	image="mod_image.jpg"
+	author="Local"
+	tags="Visual,Realism,Utility"
+	changeNotes="1.0: Renamed to Tracer Customization. Added NBT + Distort Wave coexistence mode (keeps Distort Wave on Sniper Support while suppressing non-sniper native trails), Sniper Support 3D tracer support, wall-penetration trajectory sync, ammo-mod safety, customizable in-editor hotkey, and BackgroundDrawList UI layer separation."
+	languageMod=""
+	gameVersion="116"
+	version="1.0"
+/>
