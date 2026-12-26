@@ -85,7 +85,7 @@ typedef struct TracerConfig {
     float size;           /* 0.15..3.00 */
     float length;         /* 0.20..3.00 */
     float animSpeed;      /* 0.20..3.00 */
-    float waveWidth;      /* 0.20..3.00 (per-weapon Distort Wave thickness multiplier) */
+    float waveWidth;      /* 0.20..8.00 (per-weapon Distort Wave girth multiplier) */
     float offsetSideCm;   /* -30..+30 cm (L/R) */
     float offsetFwdCm;    /* -60..+60 cm (Back/Fwd) */
     float offsetUpCm;     /* -40..+40 cm (Down/Up in 3D Y) */
@@ -145,6 +145,7 @@ static int g_weaponCfgCount = 0;
 static void** g_ppGameServer = NULL;
 static void** g_ppGameInput  = NULL;
 static void** g_ppObjectLib  = NULL;
+static void** g_ppRenderer   = NULL;
 static void*  g_humanListPtr = NULL;
 static void*  g_clientHumanListPtr = NULL;
 static void*  g_sniperPosListPtr = NULL;
@@ -153,13 +154,19 @@ static void*  g_fnFirearmReload = NULL;
 static void*  g_fnRaycastMulti  = NULL;
 static void*  g_fnSetTracersTr  = NULL;
 static void*  g_fnCreateParts   = NULL;
+static void*  g_fnCalcPartMats  = NULL;
 static FnRaycastClosest        g_fnRaycastClosest = NULL;
 static FnGetSelectedHuman      g_fnGetSelectedHuman = NULL;
 static FnGetFirearmMuzzlePoint g_fnGetMuzzlePoint = NULL;
 static FnGetParticleTemplate   g_fnGetParticleTmpl = NULL;
 
 static int32_t g_offGameCommonColWorld = -1;
+static int32_t g_offGameCommonMap      = -1;
+static int32_t g_offMapWidthMeters     = -1;
+static int32_t g_offMapHeightMeters    = -1;
 static int32_t g_offGameClientCamera   = -1;
+static int32_t g_offGameClientViewport = -1;
+static int32_t g_offRendererCamera     = -1;
 static int32_t g_offCameraMatView      = -1;
 static int32_t g_offCameraMatProj      = -1;
 static int32_t g_offListHead           = -1;
@@ -171,7 +178,13 @@ static int32_t g_offClientListOwner    = -1;
 static int32_t g_offSniperListHead     = -1;
 static int32_t g_offSniperListNext     = -1;
 static int32_t g_offSniperListOwner    = -1;
+static int32_t g_offSniperFiringPos    = -1;
+static int32_t g_offSniperShotPos      = -1;
 static int32_t g_offSniperTargetPos    = -1;
+static int32_t g_offSniperOverwatchPos = -1;
+static int32_t g_offSniperCurTarget    = -1;
+static int32_t g_offSniperOnOverwatch  = -1;
+static int32_t g_offSniperManualAim    = -1;
 static int32_t g_offEntityId           = -1;
 static int32_t g_offEntityHealth       = -1;
 static int32_t g_offEntityOrigin       = -1;
@@ -202,13 +215,11 @@ static int32_t g_offRayResultBlocking  = -1;
 static int32_t g_rayResultSize         = 0;
 static int32_t g_offRendererPartsPool  = -1;
 static int32_t g_offPsTemplate         = -1;
+static int32_t g_offPsGeneration       = -1;
 static int32_t g_offPsTmplName         = -1;
-static int32_t g_offPsScale            = -1;
-static int32_t g_offPsEmitters         = -1;
-static int32_t g_offListEmitterPtr     = -1;
-static int32_t g_offListEmitterCount   = -1;
-static int32_t g_szParticleEmitter     = 0;
-static int32_t g_offEmitterScale       = -1;
+static int32_t g_offEmitterTpl         = -1;
+static int32_t g_offEmitterSystem      = -1;
+static int32_t g_offEmitterTplSizeMin  = -1;
 static int64_t g_eqpTypeFirearm        = -1;
 static int64_t g_humanTypeBadGuy       = -1;
 static int64_t g_moveFlagCrouched      = 0;
@@ -317,6 +328,16 @@ typedef struct RecentShot {
 } RecentShot;
 static RecentShot g_recentShots[MAX_RECENT_SHOTS];
 static int g_recentShotNext = 0;
+
+/* Per-ParticleSystem Distort Wave girth (sizeMin.x) multiplier cache, keyed by (ps, generation) */
+#define MAX_PS_WAVE_CACHE 64
+typedef struct PsWaveWidthEntry {
+    void*    ps;
+    uint16_t generation;
+    float    waveWidth;
+} PsWaveWidthEntry;
+static PsWaveWidthEntry g_psWaveWidthCache[MAX_PS_WAVE_CACHE];
+static int g_psWaveWidthNext = 0;
 
 /* Last observed off-map Sniper Support straight-line trajectory (for on-map sample preview) */
 static bool  g_hasLastSniper    = false;
@@ -442,7 +463,7 @@ static void clamp_cfg(TracerConfig* c) {
     c->size           = clamp_f(c->size, 0.15f, 3.00f);
     c->length         = clamp_f(c->length, 0.20f, 3.00f);
     c->animSpeed      = clamp_f(c->animSpeed, 0.20f, 3.00f);
-    c->waveWidth      = clamp_f(c->waveWidth, 0.20f, 3.00f);
+    c->waveWidth      = clamp_f(c->waveWidth, 0.20f, 8.00f);
     c->offsetSideCm   = clamp_f(c->offsetSideCm, -30.0f, 30.0f);
     c->offsetFwdCm    = clamp_f(c->offsetFwdCm, -60.0f, 60.0f);
     c->offsetUpCm     = clamp_f(c->offsetUpCm, -40.0f, 40.0f);
@@ -1298,9 +1319,10 @@ static int hook_firearm_fire_pre(DK2ML_Regs* regs, void* user) {
         }
     }
 
+    bool isSniperWeapon = is_sniper_support_weapon_name(wName);
     Vec3 startW, dirW;
     apply_tracer_offsets(&baseOrigin, &unitDir, &cfg, &startW, &dirW);
-    float travelDist = trace_impact_distance(&startW, &dirW, 45.0f);
+    float travelDist = trace_impact_distance(&startW, &dirW, isSniperWeapon ? 400.0f : 45.0f);
 
     int spawnedIdx = -1;
     if (g_lockInit) EnterCriticalSection(&g_tracerLock);
@@ -1308,7 +1330,7 @@ static int hook_firearm_fire_pre(DK2ML_Regs* regs, void* user) {
     TracerStreak* tr = &g_tracers[spawnedIdx];
     g_tracerNext = (g_tracerNext + 1) % MAX_ACTIVE_TRACERS;
     tr->active      = true;
-    tr->isSniper    = is_sniper_support_weapon_name(wName);
+    tr->isSniper    = isSniperWeapon;
     tr->waveSynced  = false;
     tr->framesDrawn = 0;
     tr->start       = startW;
@@ -1432,7 +1454,7 @@ static int hook_set_tracers_transform_pre(DK2ML_Regs* regs, void* user) {
     bool isSniperTmpl = is_sniper_particle_system(ps);
 
     float actualDist = sqrtf(disp->x * disp->x + disp->y * disp->y + disp->z * disp->z);
-    float maxAllowedDist = isSniperTmpl ? 400.0f : 120.0f;
+    float maxAllowedDist = 400.0f;
     bool validDist = isfinite(actualDist) && actualDist >= 0.25f && actualDist <= maxAllowedDist;
     bool matchedExisting = false;
     bool matchedRecentShot = false;
@@ -1456,14 +1478,14 @@ static int hook_set_tracers_transform_pre(DK2ML_Regs* regs, void* user) {
 
         if (g_lockInit) EnterCriticalSection(&g_tracerLock);
         /* 1. Match recent Firearm::Fire shot to get exact per-weapon Distort Wave opt-in/out, width, offsets, and tracer */
-        uint64_t bestShotAge = 201ull;
+        uint64_t bestShotAge = 1501ull;
         bool bestShotUnsynced = false;
         int matchedShotIdx = -1;
         for (int i = 0; i < MAX_RECENT_SHOTS; ++i) {
             RecentShot* rs = &g_recentShots[i];
             if (!rs->active || nowMs < rs->spawnMs) continue;
             uint64_t age = nowMs - rs->spawnMs;
-            if (age > 200ull) continue;
+            if (age > 1500ull) continue;
             float dot = rs->dir.x * uDir.x + rs->dir.y * uDir.y + rs->dir.z * uDir.z;
             if (dot < 0.85f) continue;
             float dx = rs->origin.x - start->x;
@@ -1500,9 +1522,12 @@ static int hook_set_tracers_transform_pre(DK2ML_Regs* regs, void* user) {
                                                start);
         }
 
-        /* 2. Off-map Sniper Support config resolution before unified trajectory computation */
+        /* 2. Off-map Sniper Support config resolution before unified trajectory computation.
+         * Also detect off-map Sniper Support by geometry (all DK2 SniperPosition_Client fire from y=16m)
+         * so Replay / Cinematic Mode works even when the sniper uses a non-Tracer_Sniper template (e.g. Tracer_Rifle). */
         TracerConfig sniperCfg;
-        bool isOffMapSniper = (!matchedRecentShot && isSniperTmpl);
+        bool isSniperGeom = (start->y > 8.0f && actualDist > 15.0f);
+        bool isOffMapSniper = (!matchedRecentShot && (isSniperTmpl || isSniperGeom));
         if (isOffMapSniper) {
             g_hasLastSniper   = true;
             g_lastSniperStart = *start;
@@ -1548,14 +1573,14 @@ static int hook_set_tracers_transform_pre(DK2ML_Regs* regs, void* user) {
                 !g_tracers[matchedShotTracerIdx].waveSynced) {
                 bestIdx = matchedShotTracerIdx;
             } else {
-                uint64_t bestAge = 201ull;
+                uint64_t bestAge = 1501ull;
                 bool bestUnsynced = false;
                 for (int i = 0; i < MAX_ACTIVE_TRACERS; ++i) {
                     TracerStreak* tr = &g_tracers[i];
                     if (!tr->active) continue;
                     if (nowMs < tr->spawnMs) continue;
                     uint64_t age = nowMs - tr->spawnMs;
-                    if (age > 200ull) continue;
+                    if (age > 1500ull) continue;
 
                     float dot = tr->dir.x * finalDir.x + tr->dir.y * finalDir.y + tr->dir.z * finalDir.z;
                     if (dot < 0.85f) continue;
@@ -1656,47 +1681,77 @@ static int hook_set_tracers_transform_pre(DK2ML_Regs* regs, void* user) {
         DK2ML_SetArg(regs, 2, (uint64_t)(uintptr_t)&s_waveDisps[ci]);
     }
 
-    /* Save per-weapon waveWidth for post-hook scaling */
-    regs->scratch[0] = (allowNativeWave && ps) ? (uint64_t)(uintptr_t)ps : 0ull;
-    {
-        uint32_t wb = 0;
-        float ww = clamp_f(waveWidth, 0.20f, 3.00f);
-        memcpy(&wb, &ww, sizeof(wb));
-        regs->scratch[1] = (uint64_t)wb;
+    /* Record per-ParticleSystem waveWidth in cache for ParticleEmitter::CalcParticleMatrices girth scaling */
+    if (allowNativeWave && ps) {
+        float ww = clamp_f(waveWidth, 0.20f, 8.00f);
+        uint16_t gen = (g_offPsGeneration >= 0) ? *(const uint16_t*)((const uint8_t*)ps + g_offPsGeneration) : 0u;
+        if (g_lockInit) EnterCriticalSection(&g_tracerLock);
+        int slot = -1;
+        for (int i = 0; i < MAX_PS_WAVE_CACHE; ++i) {
+            if (g_psWaveWidthCache[i].ps == ps) { slot = i; break; }
+        }
+        if (slot < 0) {
+            slot = g_psWaveWidthNext;
+            g_psWaveWidthNext = (g_psWaveWidthNext + 1) % MAX_PS_WAVE_CACHE;
+        }
+        g_psWaveWidthCache[slot].ps         = ps;
+        g_psWaveWidthCache[slot].generation = gen;
+        g_psWaveWidthCache[slot].waveWidth  = ww;
+        if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
     }
 
     return DK2ML_CALL_ORIGINAL;
 }
 
-static void hook_set_tracers_transform_post(DK2ML_Regs* regs, void* user) {
+static int hook_calc_particle_matrices_pre(DK2ML_Regs* regs, void* user) {
     (void)user;
-    void* ps = (void*)(uintptr_t)regs->scratch[0];
-    if (!ps) return;
-    uint32_t wb = (uint32_t)regs->scratch[1];
-    float ww = 1.0f;
-    memcpy(&ww, &wb, sizeof(ww));
-    if (fabsf(ww - 1.0f) < 0.01f) return;
+    regs->scratch[0] = 0ull;
+    regs->scratch[1] = 0ull;
+    if (g_offEmitterSystem < 0 || g_offEmitterTpl < 0 || g_offEmitterTplSizeMin < 0) {
+        return DK2ML_CALL_ORIGINAL;
+    }
+    void* emitter = (void*)DK2ML_Arg(regs, 0);
+    if (!emitter) return DK2ML_CALL_ORIGINAL;
+    void* ps = *(void* const*)((const uint8_t*)emitter + g_offEmitterSystem);
+    if (!ps) return DK2ML_CALL_ORIGINAL;
 
-    if (g_offPsScale >= 0) {
-        float* sc = (float*)((uint8_t*)ps + g_offPsScale);
-        if (isfinite(*sc) && *sc > 0.05f && *sc < 20.0f) {
-            *sc *= ww;
+    float ww = 1.0f;
+    bool found = false;
+    uint16_t gen = (g_offPsGeneration >= 0) ? *(const uint16_t*)((const uint8_t*)ps + g_offPsGeneration) : 0u;
+    if (g_lockInit) EnterCriticalSection(&g_tracerLock);
+    for (int i = 0; i < MAX_PS_WAVE_CACHE; ++i) {
+        if (g_psWaveWidthCache[i].ps == ps && g_psWaveWidthCache[i].generation == gen) {
+            ww = g_psWaveWidthCache[i].waveWidth;
+            found = true;
+            break;
         }
     }
-    if (g_offPsEmitters >= 0 && g_offListEmitterPtr >= 0 && g_offListEmitterCount >= 0 &&
-        g_szParticleEmitter > 0 && g_offEmitterScale >= 0) {
-        uint8_t* list = (uint8_t*)ps + g_offPsEmitters;
-        uint8_t* arr  = *(uint8_t**)(list + g_offListEmitterPtr);
-        int32_t  cnt  = *(const int32_t*)(list + g_offListEmitterCount);
-        if (arr && cnt > 0 && cnt < 32) {
-            for (int32_t i = 0; i < cnt; ++i) {
-                float* esc = (float*)(arr + (size_t)i * (size_t)g_szParticleEmitter + g_offEmitterScale);
-                if (isfinite(*esc) && *esc > 0.05f && *esc < 20.0f) {
-                    *esc *= ww;
-                }
-            }
-        }
-    }
+    if (g_lockInit) LeaveCriticalSection(&g_tracerLock);
+
+    if (!found || fabsf(ww - 1.0f) < 0.01f) return DK2ML_CALL_ORIGINAL;
+
+    uint8_t* tpl = *(uint8_t**)((const uint8_t*)emitter + g_offEmitterTpl);
+    if (!tpl) return DK2ML_CALL_ORIGINAL;
+    float* pSizeX = (float*)(tpl + g_offEmitterTplSizeMin);
+    float origX = *pSizeX;
+    if (!isfinite(origX) || origX <= 0.0f || origX > 50.0f) return DK2ML_CALL_ORIGINAL;
+
+    uint32_t origBits = 0;
+    memcpy(&origBits, &origX, sizeof(origBits));
+    regs->scratch[0] = (uint64_t)(uintptr_t)pSizeX;
+    regs->scratch[1] = (uint64_t)origBits;
+    *pSizeX = origX * ww;
+    return DK2ML_CALL_ORIGINAL;
+}
+
+static void hook_calc_particle_matrices_post(DK2ML_Regs* regs, void* user) {
+    (void)user;
+    float* pSizeX = (float*)(uintptr_t)regs->scratch[0];
+    if (!pSizeX) return;
+    uint32_t origBits = (uint32_t)regs->scratch[1];
+    float origX = 0.0f;
+    memcpy(&origX, &origBits, sizeof(origX));
+    *pSizeX = origX;
 }
 
 /* Secondary penetration sync + Ricochet 3D tracer detection:
@@ -1826,7 +1881,19 @@ static Vec4 mat4_mul_vec4(const float* m, Vec4 v) {
 
 static bool project_world_to_screen(void* gameClient, Vec3 worldPos, Vec2 displaySize, Vec2* outScreen) {
     if (!gameClient || !outScreen || displaySize.x <= 1.0f || displaySize.y <= 1.0f) return false;
-    const uint8_t* cam = (const uint8_t*)gameClient + g_offGameClientCamera;
+    /* Prefer GameRenderer::m_camera (the exact camera used to render the frame, including Replay Cinematic Mode
+     * and camera director mods), falling back to GameClient::m_camera. */
+    const uint8_t* cam = NULL;
+    if (g_ppRenderer && *g_ppRenderer && g_offRendererCamera >= 0) {
+        const uint8_t* rcam = (const uint8_t*)(*g_ppRenderer) + g_offRendererCamera;
+        const float* rproj = (const float*)(rcam + g_offCameraMatProj);
+        if (isfinite(rproj[0]) && fabsf(rproj[0]) > 1e-4f && isfinite(rproj[5]) && fabsf(rproj[5]) > 1e-4f) {
+            cam = rcam;
+        }
+    }
+    if (!cam) {
+        cam = (const uint8_t*)gameClient + g_offGameClientCamera;
+    }
     const float* matView = (const float*)(cam + g_offCameraMatView);
     const float* matProj = (const float*)(cam + g_offCameraMatProj);
 
@@ -1840,8 +1907,23 @@ static bool project_world_to_screen(void* gameClient, Vec3 worldPos, Vec2 displa
     float ndcY = clipPos.y * invW;
     if (ndcX < -1.4f || ndcX > 1.4f || ndcY < -1.4f || ndcY > 1.4f) return false;
 
-    outScreen->x = (ndcX + 1.0f) * 0.5f * displaySize.x;
-    outScreen->y = (1.0f - ndcY) * 0.5f * displaySize.y;
+    float vpX = 0.0f, vpY = 0.0f, vpW = displaySize.x, vpH = displaySize.y;
+    if (g_offGameClientViewport >= 0) {
+        const int32_t* vp = (const int32_t*)((const uint8_t*)gameClient + g_offGameClientViewport);
+        if (vp[2] >= 200 && vp[2] <= (int32_t)displaySize.x + 2 &&
+            vp[3] >= 100 && vp[3] <= (int32_t)displaySize.y + 2 &&
+            vp[0] >= 0 && vp[1] >= 0 &&
+            vp[0] + vp[2] <= (int32_t)displaySize.x + 2 &&
+            vp[1] + vp[3] <= (int32_t)displaySize.y + 2) {
+            vpX = (float)vp[0];
+            vpY = (float)vp[1];
+            vpW = (float)vp[2];
+            vpH = (float)vp[3];
+        }
+    }
+
+    outScreen->x = vpX + (ndcX + 1.0f) * 0.5f * vpW;
+    outScreen->y = vpY + (1.0f - ndcY) * 0.5f * vpH;
     return true;
 }
 
@@ -1964,6 +2046,49 @@ static void draw_ground_parallel_tracer_3d(void* dl, void* gameClient, Vec2 disp
     }
 }
 
+/* Compute where an off-map sniper ray P(t) = start + dir * t enters the map's playable XZ rectangle. */
+static bool compute_sniper_map_entry_dist(void* gameClient, Vec3 start, Vec3 dir, float totalDist, float* outEntryDist) {
+    if (!gameClient || !outEntryDist || g_offGameCommonMap < 0 || g_offMapWidthMeters < 0 || g_offMapHeightMeters < 0) {
+        return false;
+    }
+    void* mapPtr = *(void* const*)((const uint8_t*)gameClient + g_offGameCommonMap);
+    if (!mapPtr) return false;
+    int32_t mapWi = *(const int32_t*)((const uint8_t*)mapPtr + g_offMapWidthMeters);
+    int32_t mapHi = *(const int32_t*)((const uint8_t*)mapPtr + g_offMapHeightMeters);
+    float mapW = (float)mapWi;
+    float mapH = (float)mapHi;
+    if (mapW <= 2.0f || mapW >= 1000.0f || mapH <= 2.0f || mapH >= 1000.0f) return false;
+
+    float halfW = mapW * 0.5f;
+    float halfH = mapH * 0.5f;
+    float tMin = 0.0f, tMax = totalDist;
+    if (fabsf(dir.x) > 1e-5f) {
+        float tx1 = (-halfW - start.x) / dir.x;
+        float tx2 = ( halfW - start.x) / dir.x;
+        if (tx1 > tx2) { float tmp = tx1; tx1 = tx2; tx2 = tmp; }
+        if (tx1 > tMin) tMin = tx1;
+        if (tx2 < tMax) tMax = tx2;
+    } else if (start.x < -halfW || start.x > halfW) {
+        return false;
+    }
+    if (fabsf(dir.z) > 1e-5f) {
+        float tz1 = (-halfH - start.z) / dir.z;
+        float tz2 = ( halfH - start.z) / dir.z;
+        if (tz1 > tz2) { float tmp = tz1; tz1 = tz2; tz2 = tmp; }
+        if (tz1 > tMin) tMin = tz1;
+        if (tz2 < tMax) tMax = tz2;
+    } else if (start.z < -halfH || start.z > halfH) {
+        return false;
+    }
+    if (tMin <= tMax && tMin > 0.01f) {
+        *outEntryDist = tMin;
+        return true;
+    }
+    return false;
+}
+
+#define SNIPER_OFFMAP_SWEET_SPOT_M 14.0f
+
 static void render_active_tracers(void* dl, void* gameClient) {
     if (!dl || !gameClient || g_offGameClientCamera < 0) return;
     Vec2 disp = get_display_size();
@@ -1975,10 +2100,30 @@ static void render_active_tracers(void* dl, void* gameClient) {
         if (!tr->active) continue;
         if (nowMs < tr->spawnMs) continue; /* Wait until incoming tracer reaches ricochet impact point */
 
+        /* For distant off-map Sniper Support shots (e.g. 120m+ away), skip the invisible far-void approach
+         * and start flight at SNIPER_OFFMAP_SWEET_SPOT_M outside the map border so the tracer enters smoothly
+         * across multiple visible frames instead of crossing the whole map in <1 frame. */
+        float startSkip = 0.0f;
+        if (tr->isSniper && tr->totalDist > 25.0f) {
+            float tEntry = 0.0f;
+            if (compute_sniper_map_entry_dist(gameClient, tr->start, tr->dir, tr->totalDist, &tEntry)) {
+                float candSkip = tEntry - SNIPER_OFFMAP_SWEET_SPOT_M;
+                if (candSkip > 0.0f && candSkip < tr->totalDist - 4.0f) {
+                    startSkip = candSkip;
+                }
+            }
+        }
+        float effTotalDist = tr->totalDist - startSkip;
+        Vec3 effStart = {
+            tr->start.x + tr->dir.x * startSkip,
+            tr->start.y + tr->dir.y * startSkip,
+            tr->start.z + tr->dir.z * startSkip
+        };
+
         float speedMps = 240.0f * clamp_f(tr->animSpeed, 0.20f, 3.00f);
         float baseLenM = 3.2f * clamp_f(tr->length, 0.20f, 3.00f);
-        if (tr->isSniper && tr->totalDist > 1.0f) {
-            float minSniperSpeed = tr->totalDist / 0.085f;
+        if (tr->isSniper && effTotalDist > 1.0f) {
+            float minSniperSpeed = effTotalDist / 0.085f;
             if (minSniperSpeed > speedMps) {
                 float boost = minSniperSpeed / speedMps;
                 speedMps = minSniperSpeed;
@@ -1990,11 +2135,11 @@ static void render_active_tracers(void* dl, void* gameClient) {
         float tailDist = headDist - baseLenM;
         float alpha = 1.0f;
 
-        if (tailDist >= tr->totalDist || elapsedSec > 3.0f) {
+        if (tailDist >= effTotalDist || elapsedSec > 3.0f) {
             /* Guarantee at least 2 visible frames for short-range CQB shots (e.g. <6m at 50-60 FPS)
              * so fast tracers never expire before being drawn on screen. */
-            if (tr->framesDrawn < 2 && tr->totalDist >= 0.30f && elapsedSec <= 3.0f) {
-                headDist = tr->totalDist;
+            if (tr->framesDrawn < 2 && effTotalDist >= 0.30f && elapsedSec <= 3.0f) {
+                headDist = effTotalDist;
                 float visLen = (tr->framesDrawn == 0) ? baseLenM : (baseLenM * 0.55f);
                 tailDist = headDist - visLen;
                 if (tailDist < 0.0f) tailDist = 0.0f;
@@ -2004,9 +2149,9 @@ static void render_active_tracers(void* dl, void* gameClient) {
                 continue;
             }
         } else {
-            if (headDist > tr->totalDist) headDist = tr->totalDist;
+            if (headDist > effTotalDist) headDist = effTotalDist;
             if (tailDist < 0.0f) tailDist = 0.0f;
-            float remainFrac = clamp_f((tr->totalDist - tailDist) / baseLenM, 0.0f, 1.0f);
+            float remainFrac = clamp_f((effTotalDist - tailDist) / baseLenM, 0.0f, 1.0f);
             alpha = clamp_f(remainFrac * 1.25f, 0.0f, 1.0f);
         }
         if (headDist - tailDist < 0.05f) {
@@ -2015,14 +2160,14 @@ static void render_active_tracers(void* dl, void* gameClient) {
         }
 
         Vec3 pTailW = {
-            tr->start.x + tr->dir.x * tailDist,
-            tr->start.y + tr->dir.y * tailDist,
-            tr->start.z + tr->dir.z * tailDist
+            effStart.x + tr->dir.x * tailDist,
+            effStart.y + tr->dir.y * tailDist,
+            effStart.z + tr->dir.z * tailDist
         };
         Vec3 pHeadW = {
-            tr->start.x + tr->dir.x * headDist,
-            tr->start.y + tr->dir.y * headDist,
-            tr->start.z + tr->dir.z * headDist
+            effStart.x + tr->dir.x * headDist,
+            effStart.y + tr->dir.y * headDist,
+            effStart.z + tr->dir.z * headDist
         };
 
         draw_ground_parallel_tracer_3d(dl, gameClient, disp, pTailW, pHeadW, tr->dir,
@@ -2109,49 +2254,116 @@ static void render_live_sample_preview(void* dl, void* gameClient) {
     bool hasPreview = false;
 
     if (isSniperSupport) {
-        /* Exception for off-map Sniper Support:
-         * 1) Prefer the map's actual SniperPosition_Client entity (exact map-specific sniper vantage
-         *    origin + live green reticle target position) so the sample rides right along the map's
-         *    real green sniper laser line into the target!
-         * 2) Otherwise use the last observed Sniper Support shot's visible on-screen segment.
-         * 3) Final fallback: selected/alive operator's forward sightline. */
+        /* Live-track the map's actual SniperPosition_Client laser line:
+         * GameRenderer::RenderSniperTarget draws the live sniper laser directly in 3D from
+         * SniperPosition_Client::m_firingPosition -> SniperPosition_Client::m_shotPosition.
+         * Prioritize whichever sniper on the map is actively aiming (manual aim > locked target > overwatch > idle),
+         * then anchor the preview crosshair at a clean sweet spot just outside the map border on that exact laser line. */
         bool lineOk = false;
         Vec3 sStart = { 0.0f, 0.0f, 0.0f }, sDir = { 1.0f, 0.0f, 0.0f };
         float sDist = 0.0f;
 
-        if (g_sniperPosListPtr && g_offSniperListHead >= 0 && g_offSniperListOwner >= 0 && g_offEntityOrigin >= 0) {
+        int bestPrio = -1;
+        if (g_sniperPosListPtr && g_offSniperListHead >= 0 && g_offSniperListOwner >= 0) {
             void* node = *(void* const*)((const uint8_t*)g_sniperPosListPtr + g_offSniperListHead);
             int guard = 0;
             while (node && guard++ < 32) {
                 void* sp = *(void* const*)((const uint8_t*)node + g_offSniperListOwner);
                 node = (g_offSniperListNext >= 0) ? *(void* const*)((const uint8_t*)node + g_offSniperListNext) : NULL;
                 if (!sp) continue;
-                Vec3 spOrig = *(const Vec3*)((const uint8_t*)sp + g_offEntityOrigin);
-                if (!isfinite(spOrig.x) || !isfinite(spOrig.y) || !isfinite(spOrig.z)) continue;
 
-                if (g_offSniperTargetPos >= 0) {
-                    Vec3 tPos = *(const Vec3*)((const uint8_t*)sp + g_offSniperTargetPos);
-                    if (isfinite(tPos.x) && isfinite(tPos.y) && isfinite(tPos.z)) {
-                        float dx = tPos.x - spOrig.x, dy = tPos.y - spOrig.y, dz = tPos.z - spOrig.z;
-                        float d  = sqrtf(dx * dx + dy * dy + dz * dz);
-                        if (d > 1.0f && d < 500.0f) {
-                            sStart = spOrig;
-                            sDir   = (Vec3){ dx / d, dy / d, dz / d };
-                            sDist  = d;
-                            lineOk = true;
-                            break;
+                Vec3 spOrig = { 0.0f, 0.0f, 0.0f };
+                bool hasOrig = false;
+                if (g_offSniperFiringPos >= 0) {
+                    spOrig = *(const Vec3*)((const uint8_t*)sp + g_offSniperFiringPos);
+                    if (isfinite(spOrig.x) && isfinite(spOrig.y) && isfinite(spOrig.z) &&
+                        (fabsf(spOrig.x) > 0.001f || fabsf(spOrig.y) > 0.001f || fabsf(spOrig.z) > 0.001f)) {
+                        hasOrig = true;
+                    }
+                }
+                if (!hasOrig && g_offEntityOrigin >= 0) {
+                    spOrig = *(const Vec3*)((const uint8_t*)sp + g_offEntityOrigin);
+                    if (isfinite(spOrig.x) && isfinite(spOrig.y) && isfinite(spOrig.z)) hasOrig = true;
+                }
+                if (!hasOrig) continue;
+
+                bool isManual    = (g_offSniperManualAim >= 0)   && (*(const uint8_t*)((const uint8_t*)sp + g_offSniperManualAim) != 0);
+                uint32_t curTgt  = (g_offSniperCurTarget >= 0)   ? *(const uint32_t*)((const uint8_t*)sp + g_offSniperCurTarget) : 0u;
+                bool isOverwatch = (g_offSniperOnOverwatch >= 0) && (*(const uint8_t*)((const uint8_t*)sp + g_offSniperOnOverwatch) != 0);
+
+                int prio = 0;
+                Vec3 candEnd = { 0.0f, 0.0f, 0.0f };
+                bool hasEnd = false;
+
+                if (isManual || curTgt != 0u) {
+                    prio = isManual ? 4 : 3;
+                    if (g_offSniperShotPos >= 0) {
+                        Vec3 p = *(const Vec3*)((const uint8_t*)sp + g_offSniperShotPos);
+                        if (isfinite(p.x) && isfinite(p.y) && isfinite(p.z) &&
+                            (fabsf(p.x) > 0.001f || fabsf(p.y) > 0.001f || fabsf(p.z) > 0.001f)) {
+                            candEnd = p; hasEnd = true;
+                        }
+                    }
+                    if (!hasEnd && g_offSniperTargetPos >= 0) {
+                        Vec3 p = *(const Vec3*)((const uint8_t*)sp + g_offSniperTargetPos);
+                        if (isfinite(p.x) && isfinite(p.y) && isfinite(p.z) &&
+                            (fabsf(p.x) > 0.001f || fabsf(p.y) > 0.001f || fabsf(p.z) > 0.001f)) {
+                            candEnd = p; hasEnd = true;
+                        }
+                    }
+                } else if (isOverwatch) {
+                    prio = 2;
+                    if (g_offSniperOverwatchPos >= 0) {
+                        Vec3 p = *(const Vec3*)((const uint8_t*)sp + g_offSniperOverwatchPos);
+                        if (isfinite(p.x) && isfinite(p.y) && isfinite(p.z) &&
+                            (fabsf(p.x) > 0.001f || fabsf(p.y) > 0.001f || fabsf(p.z) > 0.001f)) {
+                            candEnd = p; hasEnd = true;
+                        }
+                    }
+                } else {
+                    prio = 1;
+                    if (g_offSniperShotPos >= 0) {
+                        Vec3 p = *(const Vec3*)((const uint8_t*)sp + g_offSniperShotPos);
+                        if (isfinite(p.x) && isfinite(p.y) && isfinite(p.z) &&
+                            (fabsf(p.x) > 0.001f || fabsf(p.y) > 0.001f || fabsf(p.z) > 0.001f)) {
+                            candEnd = p; hasEnd = true;
+                        }
+                    }
+                    if (!hasEnd && g_offSniperTargetPos >= 0) {
+                        Vec3 p = *(const Vec3*)((const uint8_t*)sp + g_offSniperTargetPos);
+                        if (isfinite(p.x) && isfinite(p.y) && isfinite(p.z) &&
+                            (fabsf(p.x) > 0.001f || fabsf(p.y) > 0.001f || fabsf(p.z) > 0.001f)) {
+                            candEnd = p; hasEnd = true;
+                        }
+                    }
+                    if (!hasEnd && g_offSniperOverwatchPos >= 0) {
+                        Vec3 p = *(const Vec3*)((const uint8_t*)sp + g_offSniperOverwatchPos);
+                        if (isfinite(p.x) && isfinite(p.y) && isfinite(p.z) &&
+                            (fabsf(p.x) > 0.001f || fabsf(p.y) > 0.001f || fabsf(p.z) > 0.001f)) {
+                            candEnd = p; hasEnd = true;
                         }
                     }
                 }
-                if (!lineOk && g_offEntityForward >= 0) {
+
+                if (hasEnd) {
+                    float dx = candEnd.x - spOrig.x, dy = candEnd.y - spOrig.y, dz = candEnd.z - spOrig.z;
+                    float d  = sqrtf(dx * dx + dy * dy + dz * dz);
+                    if (d > 1.0f && d < 2000.0f && prio > bestPrio) {
+                        sStart   = spOrig;
+                        sDir     = (Vec3){ dx / d, dy / d, dz / d };
+                        sDist    = d;
+                        lineOk   = true;
+                        bestPrio = prio;
+                    }
+                } else if (bestPrio < 0 && g_offEntityForward >= 0) {
                     Vec3 fwd = *(const Vec3*)((const uint8_t*)sp + g_offEntityForward);
                     float fl = sqrtf(fwd.x * fwd.x + fwd.y * fwd.y + fwd.z * fwd.z);
                     if (fl > 0.001f) {
-                        sStart = spOrig;
-                        sDir   = (Vec3){ fwd.x / fl, fwd.y / fl, fwd.z / fl };
-                        sDist  = 80.0f;
-                        lineOk = true;
-                        break;
+                        sStart   = spOrig;
+                        sDir     = (Vec3){ fwd.x / fl, fwd.y / fl, fwd.z / fl };
+                        sDist    = 80.0f;
+                        lineOk   = true;
+                        bestPrio = 0;
                     }
                 }
             }
@@ -2169,11 +2381,11 @@ static void render_live_sample_preview(void* dl, void* gameClient) {
         }
 
         if (lineOk) {
-            /* Walk along the sniper's real laser line to find the visible on-screen segment
-             * ending at the target (so the preview appears inside the visible map, never in black void). */
+            /* Walk along the live 3D sniper laser line to find its visible on-screen span */
             float firstVis = -1.0f, lastVis = -1.0f;
-            float marginX = 60.0f, marginY = 60.0f;
-            for (float t = 0.0f; t <= sDist; t += 0.5f) {
+            float marginX = 48.0f, marginY = 48.0f;
+            float step = (sDist > 120.0f) ? (sDist / 240.0f) : 0.5f;
+            for (float t = 0.0f; t <= sDist; t += step) {
                 Vec3 p = { sStart.x + sDir.x * t, sStart.y + sDir.y * t, sStart.z + sDir.z * t };
                 Vec2 sc;
                 if (project_world_to_screen(gameClient, p, disp, &sc) &&
@@ -2183,15 +2395,45 @@ static void render_live_sample_preview(void* dl, void* gameClient) {
                     lastVis = t;
                 }
             }
-            if (firstVis >= 0.0f && (lastVis - firstVis) >= 2.0f) {
-                /* Anchor near the target end (last 14m of visible line) so it sits right over the lit map area */
-                float segLen = lastVis - firstVis;
-                if (segLen > 14.0f) firstVis = lastVis - 14.0f;
-                baseOrigin.x = sStart.x + sDir.x * firstVis;
-                baseOrigin.y = sStart.y + sDir.y * firstVis;
-                baseOrigin.z = sStart.z + sDir.z * firstVis;
+            /* Check exact endpoint too in case sDist is not a multiple of step */
+            {
+                Vec3 pEnd = { sStart.x + sDir.x * sDist, sStart.y + sDir.y * sDist, sStart.z + sDir.z * sDist };
+                Vec2 scEnd;
+                if (project_world_to_screen(gameClient, pEnd, disp, &scEnd) &&
+                    scEnd.x >= marginX && scEnd.x <= disp.x - marginX &&
+                    scEnd.y >= marginY && scEnd.y <= disp.y - marginY) {
+                    if (firstVis < 0.0f) firstVis = sDist;
+                    lastVis = sDist;
+                }
+            }
+
+            if (firstVis >= 0.0f && (lastVis - firstVis) >= 1.5f) {
+                /* Sweet spot: place crosshair SNIPER_OFFMAP_SWEET_SPOT_M (14m) outside the map border
+                 * along the exact live laser line (clamped to visible screen span & firing origin),
+                 * so tracers fly in naturally from far off-map rather than popping out right beside the map. */
+                float tEnd = (sDist - lastVis <= step + 0.25f) ? sDist : lastVis;
+                float tAnchor = -1.0f;
+                float tEntry = 0.0f;
+                if (compute_sniper_map_entry_dist(gameClient, sStart, sDir, sDist, &tEntry)) {
+                    tAnchor = tEntry - SNIPER_OFFMAP_SWEET_SPOT_M;
+                }
+
+                if (tAnchor < 0.0f) {
+                    /* Fallback when sniper starts inside map or map bounds unavailable */
+                    tAnchor = tEnd - SNIPER_OFFMAP_SWEET_SPOT_M;
+                }
+                if (tAnchor < 0.0f) tAnchor = 0.0f;
+                if (tAnchor < firstVis) tAnchor = firstVis;
+                if (tAnchor > tEnd - 2.5f) {
+                    tAnchor = tEnd - 2.5f;
+                    if (tAnchor < firstVis) tAnchor = firstVis;
+                }
+
+                baseOrigin.x = sStart.x + sDir.x * tAnchor;
+                baseOrigin.y = sStart.y + sDir.y * tAnchor;
+                baseOrigin.z = sStart.z + sDir.z * tAnchor;
                 baseDir      = sDir;
-                maxTravel    = clamp_f(lastVis - firstVis, 2.0f, 16.0f);
+                maxTravel    = clamp_f(tEnd - tAnchor, 2.0f, 55.0f);
                 hasPreview   = true;
             }
         }
@@ -2881,7 +3123,7 @@ static void render_editor_window(void* dl) {
     cy += 24.0f;
 
     snprintf(vbuf, sizeof(vbuf), "%.2fx", g_editCfg.waveWidth);
-    draw_slider_float(dl, 18, x + pad, cy, innerW, "Distort Wave Width", vbuf, &g_editCfg.waveWidth, 0.20f, 3.00f, mx, my, lmbPressed);
+    draw_slider_float(dl, 18, x + pad, cy, innerW, "Distort Wave Width", vbuf, &g_editCfg.waveWidth, 0.20f, 8.00f, mx, my, lmbPressed);
     cy += 28.0f;
 
     /* Embedded RGB Color Picker (Spectrum + Luminance Bar + Presets) */
@@ -3118,6 +3360,8 @@ static void on_map_loaded(const DK2ML_Event* ev, void* user) {
     g_tracerNext = 0;
     memset(g_psTmplCache, 0, sizeof(g_psTmplCache));
     g_psTmplNext = 0;
+    memset(g_psWaveWidthCache, 0, sizeof(g_psWaveWidthCache));
+    g_psWaveWidthNext = 0;
     memset(g_recentShots, 0, sizeof(g_recentShots));
     g_pendingMuzzleMeasure.active = 0;
     g_recentShotNext = 0;
@@ -3159,6 +3403,7 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
     g_ppGameServer       = (void**)api->ResolveSymbol("g_pGameServer");
     g_ppGameInput        = (void**)api->ResolveSymbol("g_pGameInput");
     g_ppObjectLib        = (void**)api->ResolveSymbol("g_pObjectLibrary");
+    g_ppRenderer         = (void**)api->ResolveSymbol("g_pRenderer");
     g_humanListPtr       = api->ResolveSymbol("?typeList@Human_Server@@2V?$LinkedList@VHuman_Server@@@@A");
     g_clientHumanListPtr = api->ResolveSymbol("?typeList@Human_Client@@2V?$LinkedList@VHuman_Client@@@@A");
     g_sniperPosListPtr   = api->ResolveSymbol("?typeList@SniperPosition_Client@@2V?$LinkedList@VSniperPosition_Client@@@@A");
@@ -3167,13 +3412,19 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
     g_fnRaycastMulti     = api->ResolveSymbol("CollisionWorld::RaycastMultipleHitsBounded");
     g_fnSetTracersTr     = api->ResolveSymbol("ParticleSystem::SetTracersTransform");
     g_fnCreateParts      = api->ResolveSymbol("GameRenderer::CreateParticles");
+    g_fnCalcPartMats     = api->ResolveSymbol("ParticleEmitter::CalcParticleMatrices");
     g_fnRaycastClosest   = (FnRaycastClosest)api->ResolveSymbol("?RaycastClosestHit@CollisionWorld@@QEBA_NAEBUsRaycastParams@1@AEAUsRaycastResult@1@@Z");
     g_fnGetSelectedHuman = (FnGetSelectedHuman)api->ResolveSymbol("?GetSelectedHuman@GameInput@@QEBAPEBVHuman_Client@@XZ");
     g_fnGetMuzzlePoint   = (FnGetFirearmMuzzlePoint)api->ResolveSymbol("?GetFirearmMuzzlePoint@Human_Client@@QEBA?AVVector3@@XZ");
     g_fnGetParticleTmpl  = (FnGetParticleTemplate)api->ResolveSymbol("?GetParticleTemplate@ObjectLibrary@@QEAAPEAUParticleSystem_Template@@PEBD@Z");
 
     g_offGameCommonColWorld = api->GetFieldOffset("GameCommon", "m_pCollisionWorld");
+    g_offGameCommonMap      = api->GetFieldOffset("GameCommon", "m_pMap");
+    g_offMapWidthMeters     = api->GetFieldOffset("Map", "m_widthMeters");
+    g_offMapHeightMeters    = api->GetFieldOffset("Map", "m_heightMeters");
     g_offGameClientCamera   = api->GetFieldOffset("GameClient", "m_camera");
+    g_offGameClientViewport = api->GetFieldOffset("GameClient", "m_viewport");
+    g_offRendererCamera     = api->GetFieldOffset("GameRenderer", "m_camera");
     g_offCameraMatView      = api->GetFieldOffset("Camera", "m_matView");
     g_offCameraMatProj      = api->GetFieldOffset("Camera", "m_matProjection");
     g_offListHead           = api->GetFieldOffset("LinkedList<Human_Server>", "head");
@@ -3185,9 +3436,15 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
     g_offSniperListHead     = api->GetFieldOffset("LinkedList<SniperPosition_Client>", "head");
     g_offSniperListNext     = api->GetFieldOffset("LinkedList<SniperPosition_Client>", "next");
     g_offSniperListOwner    = api->GetFieldOffset("LinkedList<SniperPosition_Client>", "owner");
+    g_offSniperFiringPos    = api->GetFieldOffset("SniperPosition_Client", "m_firingPosition");
+    g_offSniperShotPos      = api->GetFieldOffset("SniperPosition_Client", "m_shotPosition");
     g_offSniperTargetPos    = api->GetFieldOffset("SniperPosition_Client", "m_targetPosition");
     if (g_offSniperTargetPos < 0) g_offSniperTargetPos = api->GetFieldOffset("SniperPosition_Client", "m_targetOrigin");
     if (g_offSniperTargetPos < 0) g_offSniperTargetPos = api->GetFieldOffset("SniperPosition_Client", "m_target");
+    g_offSniperOverwatchPos = api->GetFieldOffset("SniperPosition_Client", "m_overwatchPosition");
+    g_offSniperCurTarget    = api->GetFieldOffset("SniperPosition_Client", "m_currentTarget");
+    g_offSniperOnOverwatch  = api->GetFieldOffset("SniperPosition_Client", "m_isOnOverwatch");
+    g_offSniperManualAim    = api->GetFieldOffset("SniperPosition_Client", "m_isAimingManually");
     g_offEntityId           = api->GetFieldOffset("Entity_Common", "m_id");
     g_offEntityHealth       = api->GetFieldOffset("Entity_Common", "m_health");
     g_offEntityOrigin       = api->GetFieldOffset("Entity_Common", "m_origin");
@@ -3217,16 +3474,14 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
     g_offRayResultBlocking  = api->GetFieldOffset("CollisionWorld::sRaycastResult", "bBlocking");
     g_rayResultSize         = api->GetTypeSize("CollisionWorld::sRaycastResult");
     g_offRendererPartsPool  = api->GetFieldOffset("GameRenderer", "m_particlesPool");
-    g_offPsTemplate         = api->GetFieldOffset("ParticleSystem", "m_pTemplate");
-    g_offPsTmplName         = api->GetFieldOffset("ParticleSystem_Template", "m_name");
-    if (g_offPsTmplName < 0) g_offPsTmplName = api->GetFieldOffset("ParticleSystem_Template", "name");
+    g_offPsTemplate         = api->GetFieldOffset("ParticleSystem", "tpl");
+    g_offPsGeneration       = api->GetFieldOffset("ParticleSystem", "generation");
+    g_offPsTmplName         = api->GetFieldOffset("ParticleSystem_Template", "name");
+    if (g_offPsTmplName < 0) g_offPsTmplName = api->GetFieldOffset("ParticleSystem_Template", "m_name");
     if (g_offPsTmplName < 0) g_offPsTmplName = api->GetFieldOffset("ParticleSystem_Template", "m_strName");
-    g_offPsScale            = api->GetFieldOffset("ParticleSystem", "m_scale");
-    g_offPsEmitters         = api->GetFieldOffset("ParticleSystem", "m_emitters");
-    g_offListEmitterPtr     = api->GetFieldOffset("List<ParticleEmitter>", "m_list");
-    g_offListEmitterCount   = api->GetFieldOffset("List<ParticleEmitter>", "m_elements");
-    g_szParticleEmitter     = api->GetTypeSize("ParticleEmitter");
-    g_offEmitterScale       = api->GetFieldOffset("ParticleEmitter", "m_scale");
+    g_offEmitterTpl         = api->GetFieldOffset("ParticleEmitter", "tpl");
+    g_offEmitterSystem      = api->GetFieldOffset("ParticleEmitter", "pSystem");
+    g_offEmitterTplSizeMin  = api->GetFieldOffset("ParticleEmitter_Template", "sizeMin");
 
     api->GetEnumValue("eEquipmentType", "EQP_FIREARM", &g_eqpTypeFirearm);
     api->GetEnumValue("eHumanType", "HUMAN_BADGUY", &g_humanTypeBadGuy);
@@ -3257,7 +3512,10 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
         install_hook(g_fnFirearmReload, hook_firearm_reload_pre, NULL, "Firearm::Reload");
     }
     if (g_fnSetTracersTr) {
-        install_hook(g_fnSetTracersTr, hook_set_tracers_transform_pre, hook_set_tracers_transform_post, "ParticleSystem::SetTracersTransform");
+        install_hook(g_fnSetTracersTr, hook_set_tracers_transform_pre, NULL, "ParticleSystem::SetTracersTransform");
+    }
+    if (g_fnCalcPartMats && g_offEmitterSystem >= 0 && g_offEmitterTpl >= 0 && g_offEmitterTplSizeMin >= 0) {
+        install_hook(g_fnCalcPartMats, hook_calc_particle_matrices_pre, hook_calc_particle_matrices_post, "ParticleEmitter::CalcParticleMatrices");
     }
     if (g_fnCreateParts && g_offRendererPartsPool >= 0) {
         install_hook(g_fnCreateParts, hook_create_particles_pre, hook_create_particles_post, "GameRenderer::CreateParticles");
