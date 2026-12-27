@@ -2766,15 +2766,23 @@ static void commit_edit_and_save(bool closeAfter) {
 
 /* --- Drawing Primitives for Movable Editor Window --- */
 
-static void draw_rect_filled(void* dl, float x0, float y0, float x1, float y1, uint32_t col) {
+static void draw_rect_filled_r(void* dl, float x0, float y0, float x1, float y1, uint32_t col, float rounding) {
     Vec2 p0 = { x0, y0 }, p1 = { x1, y1 };
-    g_fnAddRectFilled(dl, &p0, &p1, col, 0.0f, 0);
+    g_fnAddRectFilled(dl, &p0, &p1, col, rounding, 0);
+}
+
+static void draw_rect_r(void* dl, float x0, float y0, float x1, float y1, uint32_t col, float rounding, float thick) {
+    if (!g_fnAddRect) return;
+    Vec2 p0 = { x0, y0 }, p1 = { x1, y1 };
+    g_fnAddRect(dl, &p0, &p1, col, rounding, 0, thick);
+}
+
+static void draw_rect_filled(void* dl, float x0, float y0, float x1, float y1, uint32_t col) {
+    draw_rect_filled_r(dl, x0, y0, x1, y1, col, 3.0f);
 }
 
 static void draw_rect(void* dl, float x0, float y0, float x1, float y1, uint32_t col, float thick) {
-    if (!g_fnAddRect) return;
-    Vec2 p0 = { x0, y0 }, p1 = { x1, y1 };
-    g_fnAddRect(dl, &p0, &p1, col, 0.0f, 0, thick);
+    draw_rect_r(dl, x0, y0, x1, y1, col, 3.0f, thick);
 }
 
 static void draw_text(void* dl, float x, float y, uint32_t col, const char* txt) {
@@ -2789,15 +2797,20 @@ static bool hit_rect(float mx, float my, float x0, float y0, float x1, float y1)
 
 static bool draw_checkbox(void* dl, float x, float y, float hitW, const char* label, bool* val,
                           bool markCustomOnToggle, float mx, float my, bool lmbPressed) {
-    float box = 16.0f;
-    draw_rect_filled(dl, x, y, x + box, y + box, *val ? rgba_u32(55, 145, 85, 255) : rgba_u32(36, 40, 50, 255));
-    draw_rect(dl, x, y, x + box, y + box, rgba_u32(140, 155, 175, 255), 1.2f);
+    float box = 15.0f;
+    bool hov = hit_rect(mx, my, x, y - 2.0f, x + hitW, y + box + 2.0f);
+    draw_rect_filled_r(dl, x, y, x + box, y + box,
+                       *val ? rgba_u32(65, 195, 125, 255) : rgba_u32(42, 48, 56, 255), 3.0f);
+    draw_rect_r(dl, x, y, x + box, y + box,
+                hov ? rgba_u32(220, 245, 230, 255) : rgba_u32(120, 132, 145, 220), 3.0f, 1.0f);
     if (*val) {
-        draw_rect_filled(dl, x + 4.0f, y + 4.0f, x + box - 4.0f, y + box - 4.0f, rgba_u32(235, 255, 240, 255));
+        draw_rect_filled_r(dl, x + 3.5f, y + 3.5f, x + box - 3.5f, y + box - 3.5f,
+                           rgba_u32(240, 255, 245, 255), 1.5f);
     }
-    draw_text(dl, x + box + 8.0f, y + 1.0f, rgba_u32(235, 240, 250, 255), label);
+    draw_text(dl, x + box + 8.0f, y,
+              hov ? rgba_u32(255, 255, 255, 255) : rgba_u32(220, 228, 236, 255), label);
 
-    if (lmbPressed && hit_rect(mx, my, x, y - 2.0f, x + hitW, y + box + 2.0f)) {
+    if (lmbPressed && hov) {
         *val = !(*val);
         if (markCustomOnToggle) {
             g_editDirty = true;
@@ -2812,20 +2825,21 @@ static bool draw_slider_float(void* dl, int dragId, float x, float y, float w,
                               const char* label, const char* valTxt,
                               float* val, float minV, float maxV,
                               float mx, float my, bool lmbPressed) {
-    float barX = x + 150.0f, barW = w - 150.0f - 68.0f, barH = 16.0f;
-    draw_text(dl, x, y + 1.0f, rgba_u32(215, 222, 235, 255), label);
-
-    draw_rect_filled(dl, barX, y + 2.0f, barX + barW, y + barH, rgba_u32(38, 42, 52, 255));
-    draw_rect(dl, barX, y + 2.0f, barX + barW, y + barH, rgba_u32(90, 98, 115, 255), 1.0f);
+    float barX = x + 150.0f, barW = w - 150.0f - 68.0f, barH = 12.0f;
+    float sy = y + 3.0f;
+    bool hov = hit_rect(mx, my, barX - 4.0f, sy - 4.0f, barX + barW + 4.0f, sy + barH + 4.0f);
+    draw_text(dl, x, y + 1.0f, rgba_u32(215, 224, 232, 255), label);
 
     float t = clamp_f((*val - minV) / (maxV - minV), 0.0f, 1.0f);
-    draw_rect_filled(dl, barX + 1.0f, y + 3.0f, barX + 1.0f + (barW - 2.0f) * t, y + barH - 1.0f, rgba_u32(82, 145, 215, 235));
+    draw_rect_filled_r(dl, barX, sy + 2.0f, barX + barW, sy + barH - 2.0f, rgba_u32(36, 42, 50, 255), 3.0f);
+    draw_rect_filled_r(dl, barX, sy + 2.0f, barX + barW * t, sy + barH - 2.0f, rgba_u32(72, 198, 132, 255), 3.0f);
     float knobX = barX + barW * t;
-    draw_rect_filled(dl, knobX - 3.0f, y, knobX + 3.0f, y + barH + 2.0f, rgba_u32(235, 240, 250, 255));
+    draw_rect_filled_r(dl, knobX - 4.5f, sy, knobX + 4.5f, sy + barH,
+                       (g_activeDrag == dragId || hov) ? rgba_u32(245, 255, 248, 255) : rgba_u32(195, 215, 225, 255), 2.0f);
 
-    draw_text(dl, barX + barW + 8.0f, y + 1.0f, rgba_u32(235, 240, 250, 255), valTxt);
+    draw_text(dl, barX + barW + 8.0f, y + 1.0f, rgba_u32(160, 240, 195, 255), valTxt);
 
-    if (lmbPressed && hit_rect(mx, my, barX - 4.0f, y - 2.0f, barX + barW + 4.0f, y + barH + 4.0f)) {
+    if (lmbPressed && hov) {
         g_activeDrag = dragId;
     }
     if (g_activeDrag == dragId) {
@@ -2936,18 +2950,18 @@ static void render_editor_window(void* dl) {
 
     float x = g_winX, y = g_winY;
 
-    /* Window frame + title bar */
-    draw_rect_filled(dl, x, y, x + winW, y + winH, rgba_u32(18, 20, 26, 238));
-    draw_rect_filled(dl, x, y, x + winW, y + titleH, rgba_u32(32, 37, 48, 250));
-    draw_rect(dl, x, y, x + winW, y + winH, rgba_u32(105, 118, 140, 255), 1.5f);
-    draw_text(dl, x + 12.0f, y + 7.0f, rgba_u32(238, 242, 250, 255), "Tracer Customization - Editor");
+    /* Window frame + title bar (Helmet IR tactical emerald-slate theme) */
+    draw_rect_filled_r(dl, x, y, x + winW, y + winH, rgba_u32(16, 20, 26, 238), 6.0f);
+    draw_rect_filled_r(dl, x, y, x + winW, y + titleH, rgba_u32(28, 38, 46, 250), 6.0f);
+    draw_rect_r(dl, x, y, x + winW, y + winH, rgba_u32(82, 185, 130, 210), 6.0f, 1.5f);
+    draw_text(dl, x + 12.0f, y + 7.0f, rgba_u32(190, 255, 215, 255), "TRACER CUSTOMIZATION  EDITOR");
 
     /* Title-bar customizable hotkey button */
     bool hoverKey = hit_rect(mx, my, keyX0, keyY0, keyX1, keyY1);
-    uint32_t keyBg = g_capturingKey ? rgba_u32(165, 110, 32, 255)
-                                    : (hoverKey ? rgba_u32(68, 82, 108, 255) : rgba_u32(46, 54, 70, 240));
-    draw_rect_filled(dl, keyX0, keyY0, keyX1, keyY1, keyBg);
-    draw_rect(dl, keyX0, keyY0, keyX1, keyY1, g_capturingKey ? rgba_u32(255, 220, 120, 255) : rgba_u32(130, 145, 170, 255), 1.0f);
+    uint32_t keyBg = g_capturingKey ? rgba_u32(55, 140, 95, 255)
+                                    : (hoverKey ? rgba_u32(58, 72, 86, 255) : rgba_u32(38, 46, 56, 245));
+    draw_rect_filled_r(dl, keyX0, keyY0, keyX1, keyY1, keyBg, 3.0f);
+    draw_rect_r(dl, keyX0, keyY0, keyX1, keyY1, g_capturingKey ? rgba_u32(190, 255, 215, 255) : rgba_u32(115, 130, 145, 180), 3.0f, 1.0f);
     char keyLbl[32];
     if (g_capturingKey) {
         snprintf(keyLbl, sizeof(keyLbl), "Press Key...");
@@ -2956,13 +2970,13 @@ static void render_editor_window(void* dl) {
         vk_to_name(g_optToggleKey, kn, sizeof(kn));
         snprintf(keyLbl, sizeof(keyLbl), "Key: %s", kn);
     }
-    draw_text(dl, keyX0 + 7.0f, keyY0 + 3.0f, rgba_u32(240, 245, 255, 255), keyLbl);
+    draw_text(dl, keyX0 + 7.0f, keyY0 + 3.0f, rgba_u32(238, 244, 248, 255), keyLbl);
 
     /* Top-right X button */
     bool hoverX = hit_rect(mx, my, closeX0, closeY0, closeX1, closeY1);
-    draw_rect_filled(dl, closeX0, closeY0, closeX1, closeY1, hoverX ? rgba_u32(190, 50, 50, 255) : rgba_u32(120, 45, 45, 220));
-    draw_rect(dl, closeX0, closeY0, closeX1, closeY1, rgba_u32(220, 170, 170, 255), 1.0f);
-    draw_text(dl, closeX0 + 7.0f, closeY0 + 3.0f, rgba_u32(255, 255, 255, 255), "X");
+    draw_rect_filled_r(dl, closeX0, closeY0, closeX1, closeY1, hoverX ? rgba_u32(185, 55, 55, 255) : rgba_u32(120, 42, 42, 230), 3.0f);
+    draw_rect_r(dl, closeX0, closeY0, closeX1, closeY1, rgba_u32(115, 130, 145, 180), 3.0f, 1.0f);
+    draw_text(dl, closeX0 + 7.0f, closeY0 + 3.0f, rgba_u32(238, 244, 248, 255), "X");
 
     float pad = 14.0f;
     float innerW = winW - pad * 2.0f;
@@ -2971,27 +2985,29 @@ static void render_editor_window(void* dl) {
     /* Out-of-Game Menu Mode: Category filter bar for browsing all 1,222 weapons */
     if (!g_lastInGame) {
         float cPrevX = x + pad, cNextX = x + winW - pad - 24.0f;
-        draw_rect_filled(dl, cPrevX, cy, cPrevX + 24.0f, cy + 24.0f, rgba_u32(42, 54, 72, 255));
-        draw_rect(dl, cPrevX, cy, cPrevX + 24.0f, cy + 24.0f, rgba_u32(115, 135, 165, 255), 1.0f);
-        draw_text(dl, cPrevX + 8.0f, cy + 4.0f, rgba_u32(230, 240, 255, 255), "<");
+        bool hCPrev = hit_rect(mx, my, cPrevX, cy, cPrevX + 24.0f, cy + 24.0f);
+        bool hCNext = hit_rect(mx, my, cNextX, cy, cNextX + 24.0f, cy + 24.0f);
+        draw_rect_filled(dl, cPrevX, cy, cPrevX + 24.0f, cy + 24.0f, hCPrev ? rgba_u32(58, 72, 86, 255) : rgba_u32(38, 46, 56, 255));
+        draw_rect(dl, cPrevX, cy, cPrevX + 24.0f, cy + 24.0f, rgba_u32(115, 130, 145, 180), 1.0f);
+        draw_text(dl, cPrevX + 8.0f, cy + 4.0f, rgba_u32(238, 244, 248, 255), "<");
 
-        draw_rect_filled(dl, cPrevX + 28.0f, cy, cNextX - 4.0f, cy + 24.0f, rgba_u32(24, 32, 46, 255));
-        draw_rect(dl, cPrevX + 28.0f, cy, cNextX - 4.0f, cy + 24.0f, rgba_u32(95, 115, 145, 255), 1.0f);
+        draw_rect_filled(dl, cPrevX + 28.0f, cy, cNextX - 4.0f, cy + 24.0f, rgba_u32(24, 30, 38, 245));
+        draw_rect(dl, cPrevX + 28.0f, cy, cNextX - 4.0f, cy + 24.0f, rgba_u32(75, 130, 105, 180), 1.0f);
         char catLbl[96];
         int catWeaponTotal = (g_uiWeaponCount > 1) ? (g_uiWeaponCount - 1) : 0;
         snprintf(catLbl, sizeof(catLbl), "Category: %s (%d)  [Shift+Click: +/-10]",
                  menu_filter_label(g_menuCatFilter), catWeaponTotal);
-        draw_text(dl, cPrevX + 36.0f, cy + 4.0f, rgba_u32(170, 220, 255, 255), catLbl);
+        draw_text(dl, cPrevX + 36.0f, cy + 4.0f, rgba_u32(150, 220, 185, 255), catLbl);
 
-        draw_rect_filled(dl, cNextX, cy, cNextX + 24.0f, cy + 24.0f, rgba_u32(42, 54, 72, 255));
-        draw_rect(dl, cNextX, cy, cNextX + 24.0f, cy + 24.0f, rgba_u32(115, 135, 165, 255), 1.0f);
-        draw_text(dl, cNextX + 8.0f, cy + 4.0f, rgba_u32(230, 240, 255, 255), ">");
+        draw_rect_filled(dl, cNextX, cy, cNextX + 24.0f, cy + 24.0f, hCNext ? rgba_u32(58, 72, 86, 255) : rgba_u32(38, 46, 56, 255));
+        draw_rect(dl, cNextX, cy, cNextX + 24.0f, cy + 24.0f, rgba_u32(115, 130, 145, 180), 1.0f);
+        draw_text(dl, cNextX + 8.0f, cy + 4.0f, rgba_u32(238, 244, 248, 255), ">");
 
         if (lmbPressed) {
-            if (hit_rect(mx, my, cPrevX, cy, cPrevX + 24.0f, cy + 24.0f)) {
+            if (hCPrev) {
                 g_menuCatFilter = (g_menuCatFilter + 7) % 8;
                 refresh_ui_weapon_list(false);
-            } else if (hit_rect(mx, my, cNextX, cy, cNextX + 24.0f, cy + 24.0f)) {
+            } else if (hCNext) {
                 g_menuCatFilter = (g_menuCatFilter + 1) % 8;
                 refresh_ui_weapon_list(false);
             }
@@ -3005,16 +3021,17 @@ static void render_editor_window(void* dl) {
         for (int fi = 0; fi < 3; ++fi) {
             float fx = x + pad + (float)fi * (fBtnW + fGap);
             bool active = (g_menuFactionFilter == fi);
+            bool hov = hit_rect(mx, my, fx, cy, fx + fBtnW, cy + 22.0f);
             uint32_t bg = active
-                ? ((fi == 1) ? rgba_u32(42, 92, 138, 255) : ((fi == 2) ? rgba_u32(138, 48, 48, 255) : rgba_u32(68, 86, 118, 255)))
-                : rgba_u32(30, 35, 46, 235);
-            uint32_t bd = active ? rgba_u32(205, 225, 255, 255) : rgba_u32(85, 95, 115, 255);
-            uint32_t tc = active ? rgba_u32(255, 255, 255, 255) : rgba_u32(170, 180, 198, 255);
+                ? ((fi == 2) ? rgba_u32(125, 48, 48, 255) : rgba_u32(55, 140, 95, 255))
+                : (hov ? rgba_u32(58, 72, 86, 255) : rgba_u32(34, 40, 48, 235));
+            uint32_t bd = active ? rgba_u32(160, 240, 195, 220) : rgba_u32(115, 130, 145, 180);
+            uint32_t tc = active ? rgba_u32(245, 255, 248, 255) : rgba_u32(215, 224, 232, 255);
             draw_rect_filled(dl, fx, cy, fx + fBtnW, cy + 22.0f, bg);
             draw_rect(dl, fx, cy, fx + fBtnW, cy + 22.0f, bd, 1.0f);
-            float txOff = (fi == 0) ? 48.0f : ((fi == 1) ? 32.0f : 32.0f);
+            float txOff = (fi == 0) ? 48.0f : 32.0f;
             draw_text(dl, fx + txOff, cy + 3.0f, tc, kFactionLabels[fi]);
-            if (lmbPressed && hit_rect(mx, my, fx, cy, fx + fBtnW, cy + 22.0f)) {
+            if (lmbPressed && hov) {
                 if (g_menuFactionFilter != fi) {
                     g_menuFactionFilter = fi;
                     refresh_ui_weapon_list(false);
@@ -3026,12 +3043,14 @@ static void render_editor_window(void* dl) {
 
     /* Weapon selector bar: [<] Weapon Name [>]  +  [Use Global] */
     float btnPrevX = x + pad, btnNextX = x + pad + 240.0f;
-    draw_rect_filled(dl, btnPrevX, cy, btnPrevX + 24.0f, cy + 24.0f, rgba_u32(48, 55, 68, 255));
-    draw_rect(dl, btnPrevX, cy, btnPrevX + 24.0f, cy + 24.0f, rgba_u32(110, 120, 140, 255), 1.0f);
-    draw_text(dl, btnPrevX + 8.0f, cy + 4.0f, rgba_u32(240, 245, 255, 255), "<");
+    bool hWPrev = hit_rect(mx, my, btnPrevX, cy, btnPrevX + 24.0f, cy + 24.0f);
+    bool hWNext = hit_rect(mx, my, btnNextX, cy, btnNextX + 24.0f, cy + 24.0f);
+    draw_rect_filled(dl, btnPrevX, cy, btnPrevX + 24.0f, cy + 24.0f, hWPrev ? rgba_u32(58, 72, 86, 255) : rgba_u32(38, 46, 56, 255));
+    draw_rect(dl, btnPrevX, cy, btnPrevX + 24.0f, cy + 24.0f, rgba_u32(115, 130, 145, 180), 1.0f);
+    draw_text(dl, btnPrevX + 8.0f, cy + 4.0f, rgba_u32(238, 244, 248, 255), "<");
 
-    draw_rect_filled(dl, btnPrevX + 28.0f, cy, btnNextX - 4.0f, cy + 24.0f, rgba_u32(28, 32, 42, 255));
-    draw_rect(dl, btnPrevX + 28.0f, cy, btnNextX - 4.0f, cy + 24.0f, rgba_u32(90, 100, 120, 255), 1.0f);
+    draw_rect_filled(dl, btnPrevX + 28.0f, cy, btnNextX - 4.0f, cy + 24.0f, rgba_u32(24, 30, 38, 245));
+    draw_rect(dl, btnPrevX + 28.0f, cy, btnNextX - 4.0f, cy + 24.0f, rgba_u32(75, 130, 105, 180), 1.0f);
     char wLabelBuf[160];
     if (g_uiSelectedIdx == 0) {
         snprintf(wLabelBuf, sizeof(wLabelBuf), "[ Global ]");
@@ -3041,17 +3060,19 @@ static void render_editor_window(void* dl) {
     } else {
         snprintf(wLabelBuf, sizeof(wLabelBuf), "%s", g_uiWeapons[g_uiSelectedIdx]);
     }
-    draw_text(dl, btnPrevX + 34.0f, cy + 4.0f, rgba_u32(245, 225, 130, 255), wLabelBuf);
+    draw_text(dl, btnPrevX + 34.0f, cy + 4.0f, rgba_u32(190, 255, 215, 255), wLabelBuf);
 
-    draw_rect_filled(dl, btnNextX, cy, btnNextX + 24.0f, cy + 24.0f, rgba_u32(48, 55, 68, 255));
-    draw_rect(dl, btnNextX, cy, btnNextX + 24.0f, cy + 24.0f, rgba_u32(110, 120, 140, 255), 1.0f);
-    draw_text(dl, btnNextX + 8.0f, cy + 4.0f, rgba_u32(240, 245, 255, 255), ">");
+    draw_rect_filled(dl, btnNextX, cy, btnNextX + 24.0f, cy + 24.0f, hWNext ? rgba_u32(58, 72, 86, 255) : rgba_u32(38, 46, 56, 255));
+    draw_rect(dl, btnNextX, cy, btnNextX + 24.0f, cy + 24.0f, rgba_u32(115, 130, 145, 180), 1.0f);
+    draw_text(dl, btnNextX + 8.0f, cy + 4.0f, rgba_u32(238, 244, 248, 255), ">");
 
     float clrX = btnNextX + 32.0f, clrW = (x + winW - pad) - clrX;
     bool canClear = (g_uiSelectedIdx > 0 && (g_editIsCustom || find_weapon_cfg_idx(g_uiWeapons[g_uiSelectedIdx]) >= 0));
-    draw_rect_filled(dl, clrX, cy, clrX + clrW, cy + 24.0f, canClear ? rgba_u32(95, 65, 45, 255) : rgba_u32(35, 38, 46, 200));
-    draw_rect(dl, clrX, cy, clrX + clrW, cy + 24.0f, rgba_u32(115, 120, 135, 255), 1.0f);
-    draw_text(dl, clrX + 14.0f, cy + 4.0f, canClear ? rgba_u32(255, 220, 180, 255) : rgba_u32(130, 135, 145, 255), "Use Global");
+    bool hClr = hit_rect(mx, my, clrX, cy, clrX + clrW, cy + 24.0f);
+    draw_rect_filled(dl, clrX, cy, clrX + clrW, cy + 24.0f,
+                     canClear ? (hClr ? rgba_u32(150, 62, 62, 255) : rgba_u32(115, 48, 48, 255)) : rgba_u32(32, 37, 45, 200));
+    draw_rect(dl, clrX, cy, clrX + clrW, cy + 24.0f, rgba_u32(115, 130, 145, 180), 1.0f);
+    draw_text(dl, clrX + 14.0f, cy + 4.0f, canClear ? rgba_u32(245, 232, 232, 255) : rgba_u32(130, 142, 155, 255), "Use Global");
 
     if (lmbPressed) {
         int step = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) ? 10 : 1;
@@ -3207,11 +3228,11 @@ static void render_editor_window(void* dl) {
     snprintf(rgbTxt, sizeof(rgbTxt), "#%02X%02X%02X (%d,%d,%d)",
              g_editCfg.colorR, g_editCfg.colorG, g_editCfg.colorB,
              g_editCfg.colorR, g_editCfg.colorG, g_editCfg.colorB);
-    draw_text(dl, swX + 42.0f, py + 4.0f, rgba_u32(225, 230, 240, 255), rgbTxt);
+    draw_text(dl, swX + 42.0f, py + 4.0f, rgba_u32(160, 240, 195, 255), rgbTxt);
 
     uint64_t nowMs = GetTickCount64();
     if (g_statusMsg[0] && nowMs < g_statusUntilMs) {
-        draw_text(dl, x + pad, y + winH - 54.0f, rgba_u32(140, 235, 160, 255), g_statusMsg);
+        draw_text(dl, x + pad, y + winH - 54.0f, rgba_u32(160, 240, 195, 255), g_statusMsg);
     }
 
     /* Bottom-left: [Save] and [Save & Close]  |  Bottom-right: [Reset] */
@@ -3220,17 +3241,21 @@ static void render_editor_window(void* dl) {
     float scX   = saveX + saveW + 8.0f, scW = 112.0f;
     float rstX  = x + winW - pad - 76.0f, rstW = 76.0f;
 
-    draw_rect_filled(dl, saveX, btnY, saveX + saveW, btnY + 26.0f, rgba_u32(48, 120, 72, 255));
-    draw_rect(dl, saveX, btnY, saveX + saveW, btnY + 26.0f, rgba_u32(160, 225, 180, 255), 1.0f);
-    draw_text(dl, saveX + 22.0f, btnY + 5.0f, rgba_u32(255, 255, 255, 255), "Save");
+    bool hSave = hit_rect(mx, my, saveX, btnY, saveX + saveW, btnY + 26.0f);
+    bool hSc   = hit_rect(mx, my, scX,   btnY, scX + scW,     btnY + 26.0f);
+    bool hRst  = hit_rect(mx, my, rstX,  btnY, rstX + rstW,   btnY + 26.0f);
 
-    draw_rect_filled(dl, scX, btnY, scX + scW, btnY + 26.0f, rgba_u32(48, 105, 155, 255));
-    draw_rect(dl, scX, btnY, scX + scW, btnY + 26.0f, rgba_u32(165, 210, 245, 255), 1.0f);
-    draw_text(dl, scX + 14.0f, btnY + 5.0f, rgba_u32(255, 255, 255, 255), "Save & Close");
+    draw_rect_filled(dl, saveX, btnY, saveX + saveW, btnY + 26.0f, hSave ? rgba_u32(62, 145, 102, 255) : rgba_u32(45, 110, 78, 255));
+    draw_rect(dl, saveX, btnY, saveX + saveW, btnY + 26.0f, rgba_u32(115, 130, 145, 180), 1.0f);
+    draw_text(dl, saveX + 22.0f, btnY + 5.0f, rgba_u32(238, 244, 248, 255), "Save");
 
-    draw_rect_filled(dl, rstX, btnY, rstX + rstW, btnY + 26.0f, rgba_u32(85, 55, 55, 240));
-    draw_rect(dl, rstX, btnY, rstX + rstW, btnY + 26.0f, rgba_u32(190, 145, 145, 255), 1.0f);
-    draw_text(dl, rstX + 19.0f, btnY + 5.0f, rgba_u32(255, 230, 230, 255), "Reset");
+    draw_rect_filled(dl, scX, btnY, scX + scW, btnY + 26.0f, hSc ? rgba_u32(72, 168, 118, 255) : rgba_u32(55, 140, 95, 255));
+    draw_rect(dl, scX, btnY, scX + scW, btnY + 26.0f, rgba_u32(115, 130, 145, 180), 1.0f);
+    draw_text(dl, scX + 14.0f, btnY + 5.0f, rgba_u32(238, 244, 248, 255), "Save & Close");
+
+    draw_rect_filled(dl, rstX, btnY, rstX + rstW, btnY + 26.0f, hRst ? rgba_u32(160, 58, 58, 255) : rgba_u32(115, 45, 45, 255));
+    draw_rect(dl, rstX, btnY, rstX + rstW, btnY + 26.0f, rgba_u32(115, 130, 145, 180), 1.0f);
+    draw_text(dl, rstX + 19.0f, btnY + 5.0f, rgba_u32(238, 244, 248, 255), "Reset");
 
     if (lmbPressed) {
         if (hit_rect(mx, my, saveX, btnY, saveX + saveW, btnY + 26.0f)) {
@@ -3532,9 +3557,9 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
         DK2ML_MenuButton btn = {
             .structSize = sizeof(DK2ML_MenuButton),
             .tooltip = "Open Tracer Customization Editor",
-            .icon = NULL,
-            .iconHover = NULL,
-            .label = "TRACER",
+            .icon = "data/textures/gui/tracer_custom_normal.dds",
+            .iconHover = "data/textures/gui/tracer_custom_hover.dds",
+            .label = NULL,
             .onClick = on_esc_menu_button,
             .user = NULL,
         };
